@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Replay a reviewed upstream source plan and verify its packaged release."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+UPSTREAM = "https://github.com/herdrdev/herdr.git"
+TARGETS = {
+    "linux-x86_64": ("x86_64-unknown-linux-musl", "ubuntu-24.04"),
+    "linux-aarch64": ("aarch64-unknown-linux-musl", "ubuntu-24.04-arm"),
+    "macos-x86_64": ("x86_64-apple-darwin", "macos-15-intel"),
+    "macos-aarch64": ("aarch64-apple-darwin", "macos-15"),
+}
+SHA = re.compile(r"[a-f0-9]{40}")
+VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+
+
+class BuildError(Exception):
+    """Expected failure in source or artifact validation."""
+
+
+def load_plan(path: Path) -> dict:
+    """Read the one reviewed build recipe without accepting moving refs."""
+    plan = json.loads(path.read_text(encoding="utf-8"))
+    if plan["schema"] != 1:
+        raise BuildError("unsupported build.lock schema")
+    for key in ("version", "rust", "zig"):
+        if not VERSION.fullmatch(plan[key]):
+            raise BuildError(f"invalid {key} pin")
+    version = plan["version"]
+    if plan["upstream"]["tag"] != f"v{version}" or not re.fullmatch(
+        rf"v{re.escape(version)}-[a-z0-9]+(?:[.-][a-z0-9]+)*", plan["release"]
+    ):
+        raise BuildError("release tag and upstream version do not agree")
+    commits = [plan["upstream"]["commit"], *(patch["commit"] for patch in plan["patches"])]
+    if len(commits) != len(set(commits)) or any(not SHA.fullmatch(oid) for oid in commits):
+        raise BuildError("source and patch pins must be distinct full Git commit IDs")
+    for patch in plan["patches"]:
+        if "pr" in patch and (type(patch["pr"]) is not int or patch["pr"] < 1):
+            raise BuildError("upstream PR metadata must be a positive integer")
+    return plan
+
+
+def git(cwd: Path, *args: str, stdin: bytes | None = None) -> bytes:
+    """Run Git in the invocation's scratch checkout without hooks or custom diff drivers."""
+    command = ["git", "-C", str(cwd), "-c", "core.hooksPath=/dev/null", *args]
+    result = subprocess.run(command, input=stdin, capture_output=True, check=False, timeout=300)
+    if result.returncode:
+        details = result.stderr.decode(errors="replace").strip()
+        raise BuildError(f"git {args[0]} failed: {details}")
+    return result.stdout
+
+
+def require_tag(repo: Path, remote: str, ref: str, expected: str) -> None:
+    """Verify the remote tag, peeling it when it is an annotated Git tag."""
+    peeled = f"{ref}^{{}}"
+    rows = git(repo, "ls-remote", "--exit-code", remote, ref, peeled).decode().splitlines()
+    refs = {name: oid for oid, name in (row.split("\t", 1) for row in rows)}
+    if refs.get(peeled, refs.get(ref)) != expected:
+        raise BuildError(f"remote {ref} is not at the verified recipe commit {expected}")
+
+
+def prepare(plan: dict, dest: Path, remote: str = UPSTREAM, base: str | None = None) -> str:
+    """Replay only non-merge patch deltas into a disposable checkout."""
+    host_base = base or plan["upstream"]["commit"]
+    if not SHA.fullmatch(host_base):
+        raise BuildError("candidate base must be a full Git commit ID")
+    if dest.exists() or dest.is_symlink():
+        raise BuildError(f"source destination already exists: {dest}")
+    patches = [patch["commit"] for patch in plan["patches"]]
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="herdr-source-", dir=dest.parent) as temporary:
+        src = Path(temporary) / "src"
+        src.mkdir()
+        git(src, "init", "-q", "--template=")
+        # The immediate parent is needed to extract each patch's exact delta.
+        git(src, "fetch", "--no-tags", "--depth=2", remote, host_base, *patches)
+        git(src, "checkout", "-q", "--detach", host_base)
+        for patch in patches:
+            parents = git(src, "show", "-s", "--format=%P", patch).decode().split()
+            if len(parents) != 1:
+                raise BuildError(f"patch {patch} must have exactly one parent")
+            delta = git(
+                src, "diff", "--binary", "--no-ext-diff", "--no-textconv", parents[0], patch
+            )
+            try:
+                git(src, "apply", "--index", "--whitespace=nowarn", "-", stdin=delta)
+            except BuildError as error:
+                raise BuildError(
+                    f"patch {patch} cannot be replayed on {host_base}: {error}"
+                ) from error
+        if base is None:
+            cargo = tomllib.loads((src / "Cargo.toml").read_text(encoding="utf-8"))
+            if cargo["package"]["version"] != plan["version"]:
+                raise BuildError("resolved source does not report the locked Cargo version")
+        tree = git(src, "write-tree").decode().strip()
+        src.rename(dest)
+    return tree
+
+
+def digest(path: Path) -> str:
+    """Hash exact binary bytes without loading a complete binary into memory."""
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def write_json(path: Path, value: dict) -> None:
+    """Write a stable machine-readable artifact."""
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def record(src: Path, dist: Path, platform: str) -> None:
+    """Record what this platform built for independent release verification."""
+    binary = dist / f"herdr-{platform}"
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise BuildError(f"missing executable: {binary}")
+    write_json(
+        dist / f"metadata-{platform}.json",
+        {
+            "sha256": digest(binary),
+            "tree": git(src, "write-tree").decode().strip(),
+        },
+    )
+
+
+def manifest(plan: dict, dist: Path) -> None:
+    """Require four verified binaries built from the same patched source tree."""
+    assets = []
+    trees = set()
+    for platform, (target, _) in TARGETS.items():
+        name = f"herdr-{platform}"
+        data = json.loads((dist / f"metadata-{platform}.json").read_text(encoding="utf-8"))
+        if not SHA.fullmatch(data["tree"]):
+            raise BuildError(f"invalid source tree for {platform}")
+        sha256 = digest(dist / name)
+        if sha256 != data["sha256"]:
+            raise BuildError(f"uploaded binary does not match its job checksum: {name}")
+        trees.add(data["tree"])
+        assets.append(
+            {
+                "platform": platform,
+                "target": target,
+                "name": name,
+                "sha256": sha256,
+                "version": plan["version"],
+            }
+        )
+    if len(trees) != 1:
+        raise BuildError("platform builds used different patched source trees")
+    write_json(dist / "snapshot.lock", {**plan, "tree": trees.pop(), "assets": assets})
+    (dist / "SHA256SUMS").write_text(
+        "".join(f"{row['sha256']}  {row['name']}\n" for row in assets), encoding="utf-8"
+    )
+
+
+def verify_upload(plan: dict, dist: Path, release: dict) -> None:
+    """Reject a draft whose exact inventory or server-side checksums differ."""
+    if (
+        release["isDraft"] is not True
+        or release["isPrerelease"] is not True
+        or release["tagName"] != plan["release"]
+    ):
+        raise BuildError("expected the reviewed release tag to be an unpublished prerelease")
+    names = [
+        *(f"herdr-{platform}" for platform in TARGETS),
+        "snapshot.lock",
+        "SHA256SUMS",
+        "LICENSES.tar.gz",
+    ]
+    expected = {name: f"sha256:{digest(dist / name)}" for name in names}
+    actual = {row["name"]: row["digest"] for row in release["assets"]}
+    if len(release["assets"]) != len(expected) or actual != expected:
+        raise BuildError("draft release assets differ from the verified local package set")
+
+
+def main() -> int:
+    """Expose the same assembly and verification commands to CI and local builds."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    cmds = parser.add_subparsers(dest="command", required=True)
+    cmds.add_parser("plan")
+    cmds.add_parser("check-tag")
+    prep = cmds.add_parser("prepare")
+    prep.add_argument("dest", type=Path)
+    prep.add_argument("--candidate-base")
+    metadata = cmds.add_parser("record")
+    metadata.add_argument("src", type=Path)
+    metadata.add_argument("dist", type=Path)
+    metadata.add_argument("platform", choices=TARGETS)
+    verify = cmds.add_parser("manifest")
+    verify.add_argument("dist", type=Path)
+    upload = cmds.add_parser("verify-upload")
+    upload.add_argument("dist", type=Path)
+    upload.add_argument("release", type=Path)
+    args = parser.parse_args()
+    try:
+        plan = load_plan(ROOT / "build.lock")
+        if args.command == "plan":
+            matrix = [
+                {"platform": name, "target": target, "runner": runner}
+                for name, (target, runner) in TARGETS.items()
+            ]
+            print(json.dumps({**plan, "matrix": {"include": matrix}}))
+        elif args.command == "check-tag":
+            head = git(ROOT, "rev-parse", "HEAD").decode().strip()
+            require_tag(ROOT, "origin", f"refs/tags/{plan['release']}", head)
+        elif args.command == "prepare":
+            print(prepare(plan, args.dest.absolute(), base=args.candidate_base))
+        elif args.command == "record":
+            record(args.src, args.dist, args.platform)
+        elif args.command == "manifest":
+            manifest(plan, args.dist)
+        else:
+            release = json.loads(args.release.read_text(encoding="utf-8"))
+            verify_upload(plan, args.dist, release)
+    except (
+        BuildError,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        subprocess.TimeoutExpired,
+    ) as error:
+        print(f"herdr-builds: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
