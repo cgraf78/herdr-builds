@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    if: github.repository == 'cgraf78/herdr-builds'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require the locked tag on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          expected=$(python3 scripts/build.py plan | jq -er .release)
+          test "$GITHUB_REF_NAME" = "$expected"
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
+          gh api "repos/$GITHUB_REPOSITORY/immutable-releases" --jq .enabled | grep -Fx true
+
+  build:
+    needs: preflight
+    uses: ./.github/workflows/build.yml
+
+  publish:
+    name: Publish reviewed package set
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: herdr-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-package-set
+          path: verified
+      - name: Confirm the final package set
+        run: |
+          set -euo pipefail
+          python3 scripts/build.py manifest dist
+          cmp verified/snapshot.lock dist/snapshot.lock
+          cmp verified/SHA256SUMS dist/SHA256SUMS
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/herdr-*
+            dist/snapshot.lock
+            dist/SHA256SUMS
+            dist/LICENSES.tar.gz
+      - name: Stage, verify, and publish an immutable prerelease
+        run: |-
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --target "$GITHUB_SHA" --draft --prerelease \
+            --title "Herdr $GITHUB_REF_NAME" \
+            --notes 'Pinned upstream source and patches are recorded in snapshot.lock. Publication does not change the Dotfiles pin.' \
+            dist/herdr-* dist/snapshot.lock dist/SHA256SUMS dist/LICENSES.tar.gz
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,tagName,assets > "$RUNNER_TEMP/herdr-release.json"
+          python3 scripts/build.py verify-upload dist "$RUNNER_TEMP/herdr-release.json"
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --json isImmutable,isDraft --jq '.isImmutable and (.isDraft | not)' | grep -Fx true

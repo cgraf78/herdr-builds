@@ -1,0 +1,29 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+
+  required:
+    name: Required
+    if: always()
+    needs: build
+    runs-on: ubuntu-24.04
+    env:
+      BUILD_RESULT: ${{ needs.build.result }}
+    steps:
+      - name: Require all packaged targets
+        run: test "$BUILD_RESULT" = success

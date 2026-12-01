@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "release": "v0.9.5-pr5457.1",
+  "version": "0.9.5",
+  "rust": "1.96.1",
+  "zig": "0.16.0",
+  "upstream": {
+    "tag": "v0.9.5",
+    "commit": "2ecf19a92fc3a7fff75b6ce3655ef04f4625ec01"
+  },
+  "patches": [
+    {"commit": "87c4378c891c652e3aa805404c713a27b75389f6", "pr": 5457},
+    {"commit": "ff310f9a83512aeca59c1a95bac205151c2d3fb6", "pr": 5457}
+  ]
+}

@@ -1,0 +1,55 @@
+name: Upstream health
+
+on:
+  schedule:
+    - cron: '27 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pinned:
+    name: Verify pinned source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: python3 scripts/build.py prepare .source
+
+  upstream:
+    name: Inspect upstream and replay candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Report release and patch state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          {
+            echo '## Upstream releases and active patches'
+            gh release list --repo herdrdev/herdr --limit 6 --json tagName,isPrerelease \
+              --jq '.[] | "- " + .tagName + (if .isPrerelease then " (preview)" else " (stable)" end)'
+            for pr in $(jq -r '[.patches[].pr // empty] | unique[]' build.lock); do
+              gh pr view "$pr" --repo herdrdev/herdr --json state,url \
+                --jq '"- \(.url) is \(.state)"'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Try patches on current upstream HEAD without publishing
+        run: |-
+          set -euo pipefail
+          base=$(git ls-remote --exit-code https://github.com/herdrdev/herdr.git HEAD | cut -f1)
+          printf '## Candidate upstream commit %s\n' "$base" >> "$GITHUB_STEP_SUMMARY"
+          if python3 scripts/build.py prepare .candidate --candidate-base "$base"; then
+            echo 'Patches replay cleanly. The fleet selection was not changed.' >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'Review whether upstream already includes the fix or the patch needs updating.' \
+              >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
