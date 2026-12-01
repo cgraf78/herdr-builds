@@ -1,9 +1,12 @@
 {
   "schema": 1,
-  "release": "v0.9.5-pr5457.2",
+  "release": "v0.9.5-pr5457.3",
   "version": "0.9.5",
   "publisher": "cgraf78",
-  "display_patch_sha256": "b8da4a7dbd76bc7f2e1ed6c2f0b115b2053f617d10fc476e84089098e437ef77",
+  "local_patches": [
+    {"file": "herdr-build-label.patch", "sha256": "b8da4a7dbd76bc7f2e1ed6c2f0b115b2053f617d10fc476e84089098e437ef77"},
+    {"file": "herdr-command-copy.patch", "sha256": "6cfcb8a743e65d3961b20c531b68162a36a07a8caf7c159958bd07d130997634"}
+  ],
   "rust": "1.96.1",
   "zig": "0.16.0",
   "upstream": {

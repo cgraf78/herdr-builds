@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import errno
 import json
 import os
+import re
 import select
+import shlex
 import signal
 import struct
 import subprocess
@@ -21,6 +24,9 @@ from typing import TypeVar
 SESSION = "package-smoke"
 WAIT_SECONDS = 10
 T = TypeVar("T")
+FIRST_BLOCK = b"$ printf zero\nFIRST:zero"
+LAST_BLOCK = b"$ printf one\nFIRST:one"
+CLIPBOARD = re.compile(rb"\x1b\]52;[cp]?;([A-Za-z0-9+/=]+)(?:\x07|\x1b\\)")
 
 
 def wait(label: str, check: Callable[[], T], limit: float = WAIT_SECONDS) -> T:
@@ -34,7 +40,7 @@ def wait(label: str, check: Callable[[], T], limit: float = WAIT_SECONDS) -> T:
 
 
 def run_client(binary: Path, env: dict[str, str], root: Path) -> None:
-    """Use real keyboard bytes to switch tabs and detach from the named server."""
+    """Copy command blocks, switch tabs and detach using actual key bytes."""
     import fcntl
     import pty
     import termios
@@ -63,6 +69,15 @@ def run_client(binary: Path, env: dict[str, str], root: Path) -> None:
         read()
         return marker in frames
 
+    def clipboard(count: int) -> list[bytes] | None:
+        read()
+        events = CLIPBOARD.findall(frames)
+        return (
+            [base64.b64decode(event, validate=True) for event in events]
+            if len(events) >= count
+            else None
+        )
+
     def exited() -> bool:
         nonlocal pid
         read()
@@ -76,6 +91,17 @@ def run_client(binary: Path, env: dict[str, str], root: Path) -> None:
 
     try:
         wait("first pane output in the attached TUI", lambda: rendered(b"FIRST:one"))
+        os.write(fd, b"\x02o")
+        if wait("single command clipboard", lambda: clipboard(1)) != [LAST_BLOCK]:
+            raise RuntimeError("single command copy did not reach the attached terminal")
+        os.write(fd, b"\x02O")
+        wait("command count prompt", lambda: rendered(b"copy last N"))
+        os.write(fd, b"2\r")
+        if wait("multiple command clipboard", lambda: clipboard(2)) != [
+            LAST_BLOCK,
+            FIRST_BLOCK + b"\n\n" + LAST_BLOCK,
+        ]:
+            raise RuntimeError("multiple command copy did not preserve command or output order")
         os.write(fd, b"\x02n")
         wait("the next tab's pane output", lambda: rendered(b"SECOND:two"))
         os.write(fd, b"\x02q")
@@ -112,7 +138,8 @@ def smoke(binary: Path, expected: str, root: Path) -> None:
     config.parent.mkdir(mode=0o700)
     config.write_text(
         "onboarding = false\n[update]\nversion_check = false\nmanifest_check = false\n"
-        '[keys]\nnext_tab = "prefix+n"\ndetach = "prefix+q"\n',
+        '[keys]\nnext_tab = "prefix+n"\ndetach = "prefix+q"\n'
+        'copy_last_command_output = "prefix+o"\ncopy_last_n_command_outputs = "prefix+shift+o"\n',
         encoding="utf-8",
     )
     # Named clients and the server share only this scratch configuration.
@@ -184,9 +211,23 @@ def smoke(binary: Path, expected: str, root: Path) -> None:
                 "tab", "create", "--workspace", workspace_id, "--label", "Second", "--no-focus"
             )
             second = tab["root_pane"]["pane_id"]
-            # Make the two markers differ across all cells, so an incremental
-            # repaint still emits the full new marker. The echo holds neither.
-            run("pane", "run", first, "printf 'FIRST:%s\\n' one")
+            # The package test owns this PTY. Emit deterministic prompt zones
+            # independently of the runner's shell setup and keep the pane live.
+            prompt = r"\033]133;A\007fixture@host:~\r\n\033]133;P;k=c\007$ \033]133;B\007"
+            output = r"\r\n\033]133;C\007"
+            transcript = (
+                prompt
+                + "printf zero"
+                + output
+                + r"FIRST:zero\r\n"
+                + prompt
+                + "printf one"
+                + output
+                + r"FIRST:one\r\n"
+                + prompt
+            )
+            run("pane", "run", first, f"printf %b {shlex.quote(transcript)}; IFS= read -r stop")
+            # An incremental repaint retains common cells across tab switches.
             run("pane", "run", second, "printf 'SECOND:%s\\n' two")
             run_client(binary, env, root)
             if not status().get("running"):
@@ -207,7 +248,7 @@ def smoke(binary: Path, expected: str, root: Path) -> None:
                     with suppress(ProcessLookupError):
                         os.killpg(server.pid, signal.SIGKILL)
                     server.wait(timeout=3)
-    print(f"PASS {version}: named server, pane output, native tab switch, detach, and shutdown")
+    print(f"PASS {version}: named server, command copy, native tab switch, detach, and shutdown")
 
 
 def main() -> int:

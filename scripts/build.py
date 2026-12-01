@@ -24,6 +24,7 @@ SHA = re.compile(r"[a-f0-9]{40}")
 SHA256 = re.compile(r"[a-f0-9]{64}")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 PUBLISHER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
+LOCAL_PATCH = re.compile(r"herdr-[a-z0-9]+(?:-[a-z0-9]+)*\.patch")
 
 
 class BuildError(Exception):
@@ -40,8 +41,25 @@ def load_plan(path: Path) -> dict:
             raise BuildError(f"invalid {key} pin")
     if not PUBLISHER.fullmatch(plan["publisher"]):
         raise BuildError("publisher must be one GitHub-owner label component")
-    if "display_patch_sha256" in plan and not SHA256.fullmatch(plan["display_patch_sha256"]):
-        raise BuildError("display patch must be pinned by its full SHA-256")
+    if "display_patch_sha256" in plan:
+        raise BuildError("move the display patch digest to local_patches")
+    local_patches = plan.get("local_patches", [])
+    seen = set()
+    if not isinstance(local_patches, list):
+        raise BuildError("local_patches must be an ordered list")
+    for patch in local_patches:
+        if (
+            not isinstance(patch, dict)
+            or patch.keys() != {"file", "sha256"}
+            or not isinstance(patch["file"], str)
+            or not LOCAL_PATCH.fullmatch(patch["file"])
+            or not isinstance(patch["sha256"], str)
+            or not SHA256.fullmatch(patch["sha256"])
+        ):
+            raise BuildError("local patches need a patch filename and full SHA-256")
+        if patch["file"] in seen:
+            raise BuildError(f"repeated local patch: {patch['file']}")
+        seen.add(patch["file"])
     version = plan["version"]
     if plan["upstream"]["tag"] != f"v{version}" or not re.fullmatch(
         rf"v{re.escape(version)}-[a-z0-9]+(?:[.-][a-z0-9]+)*", plan["release"]
@@ -84,17 +102,22 @@ def require_tag(repo: Path, remote: str, ref: str, expected: str) -> None:
 
 
 def prepare(plan: dict, dest: Path, remote: str = UPSTREAM, base: str | None = None) -> str:
-    """Replay reviewed upstream deltas and our optional display-only patch."""
+    """Replay reviewed upstream deltas, then the exact locked local patches."""
     host_base = base or plan["upstream"]["commit"]
     if not SHA.fullmatch(host_base):
         raise BuildError("candidate base must be a full Git commit ID")
     if dest.exists() or dest.is_symlink():
         raise BuildError(f"source destination already exists: {dest}")
-    display_delta = None
-    if "display_patch_sha256" in plan:
-        display_delta = (ROOT / "patches/herdr-build-label.patch").read_bytes()
-        if hashlib.sha256(display_delta).hexdigest() != plan["display_patch_sha256"]:
-            raise BuildError("local display patch does not match the locked SHA-256")
+    local_deltas = []
+    for patch in plan.get("local_patches", []):
+        name = patch["file"]
+        path = ROOT / "patches" / name
+        if path.is_symlink() or not path.is_file():
+            raise BuildError(f"missing regular local patch: {name}")
+        delta = path.read_bytes()
+        if hashlib.sha256(delta).hexdigest() != patch["sha256"]:
+            raise BuildError(f"local patch {name} does not match the locked SHA-256")
+        local_deltas.append((name, delta))
     patches = [patch["commit"] for patch in plan["patches"]]
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="herdr-source-", dir=dest.parent) as temporary:
@@ -117,8 +140,11 @@ def prepare(plan: dict, dest: Path, remote: str = UPSTREAM, base: str | None = N
                 raise BuildError(
                     f"patch {patch} cannot be replayed on {host_base}: {error}"
                 ) from error
-        if display_delta is not None:
-            git(src, "apply", "--index", "--whitespace=nowarn", "-", stdin=display_delta)
+        for name, delta in local_deltas:
+            try:
+                git(src, "apply", "--index", "--whitespace=nowarn", "-", stdin=delta)
+            except BuildError as error:
+                raise BuildError(f"local patch {name} cannot be replayed: {error}") from error
         if base is None:
             cargo = tomllib.loads((src / "Cargo.toml").read_text(encoding="utf-8"))
             if cargo["package"]["version"] != plan["version"]:
