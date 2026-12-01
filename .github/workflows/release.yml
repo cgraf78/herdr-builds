@@ -21,21 +21,19 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Require the locked tag on main
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           expected=$(python3 scripts/build.py plan | jq -er .release)
           test "$GITHUB_REF_NAME" = "$expected"
           git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
-          gh api "repos/$GITHUB_REPOSITORY/immutable-releases" --jq .enabled | grep -Fx true
+          python3 scripts/build.py check-tag
 
   build:
     needs: preflight
     uses: ./.github/workflows/build.yml
 
-  publish:
-    name: Publish reviewed package set
+  stage:
+    name: Stage verified release draft
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -70,17 +68,17 @@ jobs:
             dist/snapshot.lock
             dist/SHA256SUMS
             dist/LICENSES.tar.gz
-      - name: Stage, verify, and publish an immutable prerelease
+      - name: Stage and verify the draft
         run: |-
           set -euo pipefail
+          python3 scripts/build.py check-tag
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --target "$GITHUB_SHA" --draft --prerelease \
             --title "Herdr $GITHUB_REF_NAME" \
             --notes 'Pinned upstream source and patches are recorded in snapshot.lock. Publication does not change the Dotfiles pin.' \
             dist/herdr-* dist/snapshot.lock dist/SHA256SUMS dist/LICENSES.tar.gz
           gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --json isDraft,tagName,assets > "$RUNNER_TEMP/herdr-release.json"
+            --json isDraft,isPrerelease,tagName,assets > "$RUNNER_TEMP/herdr-release.json"
           python3 scripts/build.py verify-upload dist "$RUNNER_TEMP/herdr-release.json"
-          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
-          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --json isImmutable,isDraft --jq '.isImmutable and (.isDraft | not)' | grep -Fx true
+          echo "Verified draft for $GITHUB_REF_NAME. Publish using the procedure in README.md." \
+            >> "$GITHUB_STEP_SUMMARY"

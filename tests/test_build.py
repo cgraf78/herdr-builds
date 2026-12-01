@@ -68,6 +68,14 @@ class BuildTests(unittest.TestCase):
         with self.assertRaises(build.BuildError):
             build.load_plan(path)
 
+    def test_tag_is_bound_to_the_verified_commit(self):
+        name = self.plan["release"]
+        self.git("tag", "-am", "release fixture", name)
+        ref = f"refs/tags/{name}"
+        build.require_tag(self.repo, self.repo.as_uri(), ref, self.git("rev-parse", "HEAD"))
+        with self.assertRaises(build.BuildError):
+            build.require_tag(self.repo, self.repo.as_uri(), ref, self.plan["upstream"]["commit"])
+
     def stage(self):
         dist = self.root / "dist"
         dist.mkdir()
@@ -113,6 +121,7 @@ class BuildTests(unittest.TestCase):
         ]
         release = {
             "isDraft": True,
+            "isPrerelease": True,
             "tagName": self.plan["release"],
             "assets": [
                 {"name": name, "digest": "sha256:" + build.digest(dist / name)}
@@ -120,6 +129,10 @@ class BuildTests(unittest.TestCase):
             ],
         }
         build.verify_upload(self.plan, dist, release)
+        release["isPrerelease"] = False
+        with self.assertRaises(build.BuildError):
+            build.verify_upload(self.plan, dist, release)
+        release["isPrerelease"] = True
         release["assets"][0]["digest"] = "sha256:" + "a" * 64
         with self.assertRaises(build.BuildError):
             build.verify_upload(self.plan, dist, release)

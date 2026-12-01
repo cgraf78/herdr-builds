@@ -60,6 +60,15 @@ def git(cwd: Path, *args: str, stdin: bytes | None = None) -> bytes:
     return result.stdout
 
 
+def require_tag(repo: Path, remote: str, ref: str, expected: str) -> None:
+    """Verify the remote tag, peeling it when it is an annotated Git tag."""
+    peeled = f"{ref}^{{}}"
+    rows = git(repo, "ls-remote", "--exit-code", remote, ref, peeled).decode().splitlines()
+    refs = {name: oid for oid, name in (row.split("\t", 1) for row in rows)}
+    if refs.get(peeled, refs.get(ref)) != expected:
+        raise BuildError(f"remote {ref} is not at the verified recipe commit {expected}")
+
+
 def prepare(plan: dict, dest: Path, remote: str = UPSTREAM, base: str | None = None) -> str:
     """Replay only non-merge patch deltas into a disposable checkout."""
     host_base = base or plan["upstream"]["commit"]
@@ -155,8 +164,12 @@ def manifest(plan: dict, dist: Path) -> None:
 
 def verify_upload(plan: dict, dist: Path, release: dict) -> None:
     """Reject a draft whose exact inventory or server-side checksums differ."""
-    if release["isDraft"] is not True or release["tagName"] != plan["release"]:
-        raise BuildError("expected the reviewed release tag to be an unpublished draft")
+    if (
+        release["isDraft"] is not True
+        or release["isPrerelease"] is not True
+        or release["tagName"] != plan["release"]
+    ):
+        raise BuildError("expected the reviewed release tag to be an unpublished prerelease")
     names = [
         *(f"herdr-{platform}" for platform in TARGETS),
         "snapshot.lock",
@@ -174,6 +187,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     cmds = parser.add_subparsers(dest="command", required=True)
     cmds.add_parser("plan")
+    cmds.add_parser("check-tag")
     prep = cmds.add_parser("prepare")
     prep.add_argument("dest", type=Path)
     prep.add_argument("--candidate-base")
@@ -195,6 +209,9 @@ def main() -> int:
                 for name, (target, runner) in TARGETS.items()
             ]
             print(json.dumps({**plan, "matrix": {"include": matrix}}))
+        elif args.command == "check-tag":
+            head = git(ROOT, "rev-parse", "HEAD").decode().strip()
+            require_tag(ROOT, "origin", f"refs/tags/{plan['release']}", head)
         elif args.command == "prepare":
             print(prepare(plan, args.dest.absolute(), base=args.candidate_base))
         elif args.command == "record":

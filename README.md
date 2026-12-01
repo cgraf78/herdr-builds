@@ -37,12 +37,43 @@ publishes a release, or moves the fleet pin.
 
 ## Publish and choose a build
 
-Keep immutable releases enabled. After `Tests / Required` is green on the
-intended `main` commit, create and push the exact tag printed by
-`python3 scripts/build.py plan | jq -r .release`. The release workflow rebuilds
-all four targets, attests the outputs, and checks server-side digests before
-publishing the draft as an immutable prerelease. Never replace a published tag
-or asset. If an upload is interrupted, inspect its draft before retrying.
+Keep immutable releases enabled and protect `v*` tags against updates and
+deletions. After `Tests / Required` is green on the intended `main` commit,
+create and push the tag printed by `python3 scripts/build.py plan | jq -r .release`.
+The release workflow rebuilds all four targets, attests the outputs, and
+verifies the hosted digests. It stops at a draft.
+
+To publish, use your existing repository-admin `gh` login from the tagged
+checkout. Check the immutable-release setting and the tag again. Verify the
+draft inventory and checksums against the successful tag run's artifacts,
+not bytes downloaded from the draft itself. For example, set `run` to that
+successful **Release** run's ID and use:
+
+```bash
+(
+  set -euo pipefail
+  tag=$(python3 scripts/build.py plan | jq -er .release)
+  repo=cgraf78/herdr-builds
+  stage=$(mktemp -d)
+  gh api "repos/$repo/immutable-releases" --jq .enabled | grep -Fx true
+  python3 scripts/build.py check-tag
+  gh run view "$run" --repo "$repo" --json workflowName,conclusion,headSha |
+    jq -e --arg commit "$(git rev-parse HEAD)" \
+      '.workflowName == "Release" and .conclusion == "success" and .headSha == $commit'
+  gh run download "$run" --repo "$repo" --pattern 'herdr-*' --dir "$stage/jobs"
+  gh run download "$run" --repo "$repo" --name verified-package-set --dir "$stage/dist"
+  cp "$stage/jobs"/herdr-*/* "$stage/dist/"
+  gh release view "$tag" --repo "$repo" --json tagName,isDraft,isPrerelease,assets > "$stage/draft.json"
+  python3 scripts/build.py verify-upload "$stage/dist" "$stage/draft.json"
+  gh release edit "$tag" --repo "$repo" --draft=false
+  gh release view "$tag" --repo "$repo" --json isImmutable,isDraft,isPrerelease |
+    jq -e '.isImmutable and .isPrerelease and (.isDraft | not)'
+)
+```
+
+Never replace a published tag or asset. If an upload was interrupted, inspect
+the incomplete draft before retrying. Keep the same tag and delete only a
+confirmed incomplete unpublished draft when rebuilding it from the same commit.
 
 The release contains the four stock-format binaries, `SHA256SUMS`, upstream
 and vendored terminal notices, and `snapshot.lock`. The manifest records the
