@@ -9,8 +9,11 @@ why the patch is needed and when it can be removed.
 The first build carries only the two non-merge commits from
 [herdrdev/herdr#5457](https://github.com/herdrdev/herdr/pull/5457) over upstream
 `v0.9.5` for native link handoff. Revision 2 also enables an optional
-CLI-only build label. Neither change adds personal keybindings or alters
-the Herdr protocol version.
+CLI-only build label. Revision 3 adds optional copy actions. Herdr's stock
+pane reader drops the prompt boundaries, and copying from pane output can
+target the wrong frontend when multiple terminals are attached. The native
+actions read the retained command blocks and write only to the requesting
+terminal. They leave the protocol version and default keybindings unchanged.
 
 ## Check a change
 
@@ -29,7 +32,7 @@ python3 scripts/build.py prepare .source
 Use Python 3.11 or newer and Git. To compile locally, install the Rust and Zig
 versions from `build.lock` and the matching Rust target. Linux musl builds need
 the native musl linker. Run Cargo with `--locked` in `.source`. GitHub Actions
-runs Herdr's link regressions and tests the actual packaged executable on
+runs Herdr's link and command-copy regressions and tests the packaged executable on
 Linux and macOS, both x86-64 and arm64, using disposable named PTY sessions.
 
 The scheduled **Upstream health** workflow checks the pinned recipe and tries a
@@ -86,14 +89,16 @@ The CLI label is derived from the locked publisher and release revision.
 For example, `herdr --version` prints `herdr 0.9.5+cgraf78.pr5457.2`, while
 Herdr's structured version remains `0.9.5`. Updates and protocol behavior
 are unchanged.
-The generic label hook lives in `patches/herdr-build-label.patch`. Its exact
-SHA-256 is locked separately from the upstream PR pins. Once the selected
-upstream source supplies the same hook, remove the local patch and its
-digest. The native package smoke test verifies both sides of this contract.
+The generic label hook lives in `patches/herdr-build-label.patch`. Local
+patches replay after the upstream PR commits, in `build.lock` order, and
+each is pinned by SHA-256. Once selected upstream source supplies a local
+patch's behavior, remove the patch and its lock entry. The native package
+smoke test verifies both sides of the label contract.
 
 Publishing does not install anything. Before selecting a snapshot for Dotfiles,
 test the packaged client and server over the real WezTerm → `ds` → Eternal
 Terminal route in a disposable named session. Check plain, wrapped, and labeled
-links and ordinary tab and pane mouse controls. Generate the tracked consumer pin
+links, ordinary tab and pane mouse controls, and clipboard delivery with two
+clients. Generate the tracked consumer pin
 from the verified manifest in a separate change. Keep Shdeps as the installer and
 select the previous lock to roll back. Do not stop live sessions to test a build.

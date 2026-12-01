@@ -1,0 +1,1731 @@
+diff --git a/crates/ghostty-vt/src/command_blocks.rs b/crates/ghostty-vt/src/command_blocks.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..01bd039008bf09e30da5afb88d3ab64a10f66a13
+--- /dev/null
++++ b/crates/ghostty-vt/src/command_blocks.rs
+@@ -0,0 +1,448 @@
++//! Read shell command blocks from retained OSC 133 grid semantics.
++
++use std::{ffi::c_void, mem::size_of, ptr};
++
++use super::{ffi, ghostty_screen_point, grid_ref_graphemes_into, grid_ref_wrap_state};
++use super::{ActiveScreen, Error, GhosttyResultExt, Terminal};
++
++const INPUT: ffi::GhosttyCellSemanticContent =
++    ffi::GhosttyCellSemanticContent_GHOSTTY_CELL_SEMANTIC_INPUT;
++const OUTPUT: ffi::GhosttyCellSemanticContent =
++    ffi::GhosttyCellSemanticContent_GHOSTTY_CELL_SEMANTIC_OUTPUT;
++const PROMPT: ffi::GhosttyCellSemanticContent =
++    ffi::GhosttyCellSemanticContent_GHOSTTY_CELL_SEMANTIC_PROMPT;
++
++#[derive(Debug, PartialEq, Eq)]
++pub struct CommandBlock {
++    pub input: String,
++    pub output: String,
++}
++
++#[derive(Debug)]
++pub enum CommandBlocksError {
++    Terminal(Error),
++    TooLarge,
++}
++
++impl From<Error> for CommandBlocksError {
++    fn from(error: Error) -> Self {
++        Self::Terminal(error)
++    }
++}
++
++impl Terminal {
++    /// Read at most `count` blocks chronologically from the latest retained
++    /// rows. The next primary prompt closes a block. Ghostty does not retain
++    /// a dispatch or exit event, so this matches prompt-return semantics and
++    /// deliberately leaves the open tail alone.
++    pub fn command_blocks(
++        &self,
++        count: usize,
++        max_rows: usize,
++        mut byte_budget: usize,
++    ) -> Result<Vec<CommandBlock>, CommandBlocksError> {
++        if count == 0 || max_rows == 0 || self.active_screen()? != ActiveScreen::Primary {
++            return Ok(Vec::new());
++        }
++        let cols = self.cols()?;
++        let rows = self.total_rows()?.min(u32::MAX as usize);
++        let mut blocks = Vec::new();
++        let mut next_prompt = None;
++        // Inspect row metadata first, and stop as soon as we have enough
++        // blocks. Never reconstruct a range whose opening prompt was pruned.
++        for row in (rows.saturating_sub(max_rows)..rows).rev() {
++            let row = row as u32;
++            let cell = self.grid_ref(ghostty_screen_point(0, row))?;
++            if !is_primary_prompt(&cell)? {
++                continue;
++            }
++            // Even a marker with no surviving prompt text closes the previous
++            // range. Skipping it would absorb later prompts and their output.
++            let Some(end) = next_prompt.replace(row) else {
++                continue;
++            };
++            if !has_prompt_text(cell, cols)? {
++                continue;
++            }
++            if let Some(block) = self.command_block(cols, row, end, byte_budget)? {
++                byte_budget -= block.input.len() + block.output.len();
++                blocks.push(block);
++                if blocks.len() == count {
++                    break;
++                }
++            }
++        }
++        blocks.reverse();
++        Ok(blocks)
++    }
++
++    /// The selection starts after the last input cell, within the same
++    /// prompt pair. In a multi-line command PS2 is prompt text, not input.
++    fn command_block(
++        &self,
++        cols: u16,
++        first: u32,
++        end: u32,
++        byte_budget: usize,
++    ) -> Result<Option<CommandBlock>, CommandBlocksError> {
++        let mut input = String::new();
++        let mut graphemes = Vec::new();
++        let mut last_command_row = first;
++        let mut hard_breaks = 0;
++        let mut output_start = None;
++        'rows: for row in first..end {
++            let mut cell = self.grid_ref(ghostty_screen_point(0, row))?;
++            let (wrapped, _) = grid_ref_wrap_state(&cell)?;
++            for col in 0..cols {
++                cell.x = col;
++                match semantic_text_role(&cell)? {
++                    Some(INPUT) => {
++                        for _ in 0..std::mem::take(&mut hard_breaks) {
++                            input.push('\n');
++                        }
++                        grid_ref_graphemes_into(&cell, &mut graphemes)?;
++                        input.extend(graphemes.iter().filter_map(|&cp| char::from_u32(cp)));
++                        if input.len() > byte_budget {
++                            return Err(CommandBlocksError::TooLarge);
++                        }
++                        last_command_row = row;
++                    }
++                    Some(PROMPT) if !input.is_empty() => last_command_row = row,
++                    Some(OUTPUT) if !input.is_empty() => {
++                        output_start = Some(if row == last_command_row {
++                            (col, row)
++                        } else {
++                            (0, last_command_row + 1)
++                        });
++                        break 'rows;
++                    }
++                    _ => {}
++                }
++            }
++            if !input.is_empty() && !wrapped {
++                hard_breaks += 1;
++            }
++        }
++        if input.is_empty() {
++            return Ok(None);
++        }
++
++        let output = match output_start {
++            Some(start) => {
++                self.bounded_command_output(start, (cols - 1, end - 1), byte_budget - input.len())?
++            }
++            None => String::new(),
++        };
++        Ok(Some(CommandBlock { input, output }))
++    }
++
++    fn bounded_command_output(
++        &self,
++        start: (u16, u32),
++        end: (u16, u32),
++        limit: usize,
++    ) -> Result<String, CommandBlocksError> {
++        let selection = ffi::GhosttySelection {
++            size: size_of::<ffi::GhosttySelection>(),
++            start: self.grid_ref(ghostty_screen_point(start.0, start.1))?,
++            end: self.grid_ref(ghostty_screen_point(end.0, end.1))?,
++            rectangle: false,
++        };
++        let options = ffi::GhosttyTerminalSelectionFormatOptions {
++            size: size_of::<ffi::GhosttyTerminalSelectionFormatOptions>(),
++            emit: ffi::GhosttyFormatterFormat_GHOSTTY_FORMATTER_FORMAT_PLAIN,
++            unwrap: true,
++            trim: true,
++            selection: &selection,
++        };
++        let mut size = 0;
++        // The required size check keeps a large clipboard read from allocating
++        // an unbounded result while the pane's terminal lock is held.
++        let result = unsafe {
++            ffi::ghostty_terminal_selection_format_buf(
++                self.raw,
++                options,
++                ptr::null_mut(),
++                0,
++                &mut size,
++            )
++        };
++        if result != ffi::GhosttyResult_GHOSTTY_OUT_OF_SPACE {
++            result.into_result()?;
++        }
++        if size > limit {
++            return Err(CommandBlocksError::TooLarge);
++        }
++        if size == 0 {
++            return Ok(String::new());
++        }
++        let mut bytes = vec![0; size];
++        unsafe {
++            ffi::ghostty_terminal_selection_format_buf(
++                self.raw,
++                options,
++                bytes.as_mut_ptr(),
++                bytes.len(),
++                &mut size,
++            )
++            .into_result()?;
++        }
++        bytes.truncate(size);
++        let text = String::from_utf8_lossy(&bytes).into_owned();
++        if text.len() > limit {
++            return Err(CommandBlocksError::TooLarge);
++        }
++        Ok(text)
++    }
++}
++
++/// The marker sets the outer boundary, and never matches a PS2 continuation.
++fn is_primary_prompt(cell: &ffi::GhosttyGridRef) -> Result<bool, Error> {
++    let mut row = 0;
++    let mut role: ffi::GhosttyRowSemanticPrompt = 0;
++    unsafe {
++        ffi::ghostty_grid_ref_row(cell, &mut row).into_result()?;
++        ffi::ghostty_row_get(
++            row,
++            ffi::GhosttyRowData_GHOSTTY_ROW_DATA_SEMANTIC_PROMPT,
++            (&mut role as *mut ffi::GhosttyRowSemanticPrompt).cast(),
++        )
++        .into_result()?;
++    }
++    Ok(role == ffi::GhosttyRowSemanticPrompt_GHOSTTY_ROW_SEMANTIC_PROMPT)
++}
++
++/// A marker can outlive erased prompt cells. Do not start a copy from an
++/// ambiguous opening row without retained prompt text.
++fn has_prompt_text(mut cell: ffi::GhosttyGridRef, cols: u16) -> Result<bool, Error> {
++    for col in 0..cols {
++        cell.x = col;
++        if semantic_text_role(&cell)? == Some(PROMPT) {
++            return Ok(true);
++        }
++    }
++    Ok(false)
++}
++
++fn semantic_text_role(
++    cell: &ffi::GhosttyGridRef,
++) -> Result<Option<ffi::GhosttyCellSemanticContent>, Error> {
++    let mut raw = 0;
++    let mut has_text = false;
++    let mut role: ffi::GhosttyCellSemanticContent = 0;
++    let keys = [
++        ffi::GhosttyCellData_GHOSTTY_CELL_DATA_HAS_TEXT,
++        ffi::GhosttyCellData_GHOSTTY_CELL_DATA_SEMANTIC_CONTENT,
++    ];
++    let mut values = [
++        (&mut has_text as *mut bool).cast::<c_void>(),
++        (&mut role as *mut ffi::GhosttyCellSemanticContent).cast::<c_void>(),
++    ];
++    let mut written = 0;
++    unsafe {
++        ffi::ghostty_grid_ref_cell(cell, &mut raw).into_result()?;
++        ffi::ghostty_cell_get_multi(
++            raw,
++            keys.len(),
++            keys.as_ptr(),
++            values.as_mut_ptr(),
++            &mut written,
++        )
++        .into_result()?;
++    }
++    Ok(has_text.then_some(role))
++}
++
++#[cfg(test)]
++mod tests {
++    use crate::Terminal;
++
++    const PROMPT: &str = "\x1b]133;A\x07\x1b[36momega▶ \x1b[0m\x1b]133;B\x07";
++    const OUTPUT: &str = "\x1b]133;C\x07";
++    const DONE: &str = "\x1b]133;D;0\x07";
++
++    fn terminal(cols: u16, rows: u16, history: usize) -> Terminal {
++        Terminal::new(cols, rows, history).expect("terminal")
++    }
++
++    fn write(terminal: &mut Terminal, input: &str) {
++        terminal.write(input.as_bytes());
++    }
++
++    fn blocks(terminal: &Terminal, count: usize, rows: usize) -> Vec<(String, String)> {
++        terminal
++            .command_blocks(count, rows, 4096)
++            .unwrap()
++            .into_iter()
++            .map(|block| (block.input, block.output))
++            .collect()
++    }
++
++    #[test]
++    fn returns_only_the_requested_newest_bracketed_blocks_in_order() {
++        let mut terminal = terminal(40, 8, 1024 * 1024);
++        write(
++            &mut terminal,
++            &format!(
++                "{PROMPT}first{OUTPUT}\r\nfirst result\r\n{DONE}{PROMPT}second{OUTPUT}\r\nsecond result{DONE}{PROMPT}true{OUTPUT}\r\n{DONE}{PROMPT}"
++            ),
++        );
++        assert_eq!(
++            blocks(&terminal, 2, 10_000),
++            vec![
++                ("second".into(), "second result".into()),
++                ("true".into(), "".into())
++            ]
++        );
++    }
++
++    #[test]
++    fn unwraps_input_and_output_but_drops_native_continuation_prompt_text() {
++        let mut terminal = terminal(20, 6, 1024 * 1024);
++        write(
++            &mut terminal,
++            &format!(
++                "{PROMPT}long café input wraps\r\n\x1b]133;P;k=c\x07>> \x1b]133;B\x07second line{OUTPUT}\r\noutput wraps across rows as well\r\n\r\nnext line{DONE}{PROMPT}"
++            ),
++        );
++        assert_eq!(
++            blocks(&terminal, 1, 10_000),
++            vec![(
++                "long café input wraps\nsecond line".into(),
++                "output wraps across rows as well\n\nnext line".into()
++            )]
++        );
++    }
++
++    #[test]
++    fn requires_a_returned_prompt_even_if_live_output_or_d_is_present() {
++        let mut terminal = terminal(40, 6, 1024 * 1024);
++        write(
++            &mut terminal,
++            &format!("{PROMPT}working{OUTPUT}\r\npartial"),
++        );
++        assert!(blocks(&terminal, 5, 10_000).is_empty());
++        write(&mut terminal, DONE);
++        assert!(blocks(&terminal, 5, 10_000).is_empty());
++        write(&mut terminal, PROMPT);
++        assert_eq!(
++            blocks(&terminal, 5, 10_000),
++            vec![("working".into(), "partial".into())]
++        );
++    }
++
++    #[test]
++    fn starts_after_evicted_or_out_of_budget_opening_marks() {
++        for (history, rows) in [(0, 10_000), (1024 * 1024, 5)] {
++            let mut terminal = terminal(20, 6, history);
++            write(&mut terminal, &format!("{PROMPT}clipped{OUTPUT}\r\n"));
++            for _ in 0..30 {
++                write(&mut terminal, "orphaned tail\r\n");
++            }
++            write(
++                &mut terminal,
++                &format!("{DONE}{PROMPT}kept{OUTPUT}\r\nsurvivor{DONE}{PROMPT}"),
++            );
++            assert_eq!(
++                blocks(&terminal, 10, rows),
++                vec![("kept".into(), "survivor".into())]
++            );
++        }
++    }
++
++    #[test]
++    fn never_scans_beyond_the_ten_thousand_row_capture_window() {
++        let mut terminal = terminal(20, 6, 64 * 1024 * 1024);
++        write(&mut terminal, &format!("{PROMPT}too old{OUTPUT}\r\n"));
++        write(&mut terminal, &"old body\r\n".repeat(10_005));
++        write(
++            &mut terminal,
++            &format!("{PROMPT}retained{OUTPUT}\r\nkept{PROMPT}"),
++        );
++        assert!(terminal.total_rows().unwrap() > 10_000);
++        assert_eq!(
++            blocks(&terminal, 10_000, 10_000),
++            vec![("retained".into(), "kept".into())]
++        );
++    }
++
++    #[test]
++    fn recognizes_a_native_two_line_primary_prompt() {
++        let mut terminal = terminal(40, 8, 1024 * 1024);
++        write(
++            &mut terminal,
++            "\x1b]133;A\x07title banner\r\nopaque prompt> \x1b]133;B\x07test\x1b]133;C\x07\r\n\r\nresult",
++        );
++        write(&mut terminal, PROMPT);
++        assert_eq!(
++            blocks(&terminal, 1, 10_000),
++            vec![("test".into(), "\nresult".into())]
++        );
++    }
++
++    #[test]
++    fn leading_blank_prompt_still_bounds_the_previous_block() {
++        let mut terminal = terminal(40, 8, 1024 * 1024);
++        let leading_blank = "\x1b]133;A\x07\r\ndelayed prompt> \x1b]133;B\x07";
++        write(
++            &mut terminal,
++            &format!(
++                "{PROMPT}first{OUTPUT}\r\nfirst result\r\n{DONE}{leading_blank}unexpected\r\n{OUTPUT}not part of first\r\n{DONE}{PROMPT}last{OUTPUT}\r\nlast result\r\n{DONE}{PROMPT}"
++            ),
++        );
++        assert_eq!(
++            blocks(&terminal, 8, 10_000),
++            vec![
++                ("first".into(), "first result".into()),
++                ("last".into(), "last result".into()),
++            ]
++        );
++    }
++
++    #[test]
++    fn ignores_untagged_input_repeated_empty_prompts_and_alternate_screen() {
++        let mut terminal = terminal(40, 10, 1024 * 1024);
++        write(
++            &mut terminal,
++            &format!(
++                "\x1b]133;A\x07prompt no B anywhere{OUTPUT}\r\nignored{DONE}{PROMPT}\r\n{PROMPT}real{OUTPUT}\r\ntrue result{DONE}{PROMPT}"
++            ),
++        );
++        assert_eq!(
++            blocks(&terminal, 8, 10_000),
++            vec![("real".into(), "true result".into())]
++        );
++        write(
++            &mut terminal,
++            &format!("\x1b[?1049h{PROMPT}alt{OUTPUT}\r\nnever{DONE}{PROMPT}"),
++        );
++        assert!(blocks(&terminal, 8, 10_000).is_empty());
++    }
++
++    #[test]
++    fn keeps_same_row_output_with_no_final_newline() {
++        let mut terminal = terminal(40, 6, 1024 * 1024);
++        write(
++            &mut terminal,
++            &format!("{PROMPT}inline{OUTPUT}no newline{DONE}{PROMPT}"),
++        );
++        assert_eq!(
++            blocks(&terminal, 1, 10_000),
++            vec![("inline".into(), "no newline".into())]
++        );
++    }
++
++    #[test]
++    fn refuses_an_over_budget_result_instead_of_cutting_a_block() {
++        let mut terminal = terminal(40, 6, 1024 * 1024);
++        write(
++            &mut terminal,
++            &format!("{PROMPT}show{OUTPUT}\r\n🥾🥾🥾{DONE}{PROMPT}"),
++        );
++        assert!(terminal.command_blocks(1, 10_000, 8).is_err());
++        assert_eq!(
++            blocks(&terminal, 1, 10_000),
++            vec![("show".into(), "🥾🥾🥾".into())]
++        );
++    }
++}
+diff --git a/crates/ghostty-vt/src/lib.rs b/crates/ghostty-vt/src/lib.rs
+index 8653f7aa0416f709d9540b565ec0f478a5ad7c58..183d6afbaff72c4d0871f48bfb53630b01f5c3cc 100644
+--- a/crates/ghostty-vt/src/lib.rs
++++ b/crates/ghostty-vt/src/lib.rs
+@@ -25,10 +25,12 @@ use std::slice;
+ use std::sync::{Arc, Mutex, Once, OnceLock};
+ 
+ use crate::pane_graphics_files::OwnedExport;
++mod command_blocks;
+ #[cfg(target_os = "linux")]
+ mod native_image_sources;
+ mod native_source;
+ pub mod pane_graphics_files;
++pub use command_blocks::{CommandBlock, CommandBlocksError};
+ 
+ /// Terminfo entry the terminal emulates; child processes should see it as TERM.
+ pub const TERM: &str = "xterm-256color";
+@@ -495,7 +497,8 @@ impl CellWide {
+ 
+ type WritePtyCallback = dyn FnMut(&[u8]) + Send;
+ 
+-const MAX_CLIPBOARD_BYTES: usize = 192 * 1024;
++/// Decoded size limit for clipboard text delivered from a pane.
++pub const MAX_CLIPBOARD_BYTES: usize = 192 * 1024;
+ 
+ #[derive(Default)]
+ struct TerminalCallbackState {
+diff --git a/docs/next/api/herdr-api.schema.json b/docs/next/api/herdr-api.schema.json
+index e2553f75ff9a24fea89781773a46d68ba6ea3314..0c0831a8ab855885febc607cab83673a2d494ad8 100644
+--- a/docs/next/api/herdr-api.schema.json
++++ b/docs/next/api/herdr-api.schema.json
+@@ -2462,6 +2462,23 @@
+           ],
+           "type": "object"
+         },
++        "PaneCommandBlocksReadParams": {
++          "properties": {
++            "count": {
++              "format": "uint",
++              "minimum": 0,
++              "type": "integer"
++            },
++            "pane_id": {
++              "type": "string"
++            }
++          },
++          "required": [
++            "pane_id",
++            "count"
++          ],
++          "type": "object"
++        },
+         "PaneCopyMotion": {
+           "enum": [
+             "line_end",
+@@ -5705,6 +5722,22 @@
+           ],
+           "type": "object"
+         },
++        {
++          "properties": {
++            "method": {
++              "const": "pane.command_blocks.read",
++              "type": "string"
++            },
++            "params": {
++              "$ref": "#/schemas/request/$defs/PaneCommandBlocksReadParams"
++            }
++          },
++          "required": [
++            "method",
++            "params"
++          ],
++          "type": "object"
++        },
+         {
+           "properties": {
+             "method": {
+diff --git a/docs/next/website/src/data/config-reference.json b/docs/next/website/src/data/config-reference.json
+index f06507c142d28a58addbc6f435577861d13d1317..5b2cf4f468745d7b93bc93a489b71474c8c9f4ea 100644
+--- a/docs/next/website/src/data/config-reference.json
++++ b/docs/next/website/src/data/config-reference.json
+@@ -715,6 +715,18 @@
+           "default": "\"prefix+[\"",
+           "description": "Enter keyboard copy mode for the focused pane."
+         },
++        {
++          "key": "keys.copy_last_command_output",
++          "type": "keybinding",
++          "default": "unset",
++          "description": "Copy the focused pane's last prompt-delimited command and output to the requesting terminal. Requires OSC 133 shell integration, an endpoint that advertises command-block reads, and a receiving terminal that supports OSC 52 writes."
++        },
++        {
++          "key": "keys.copy_last_n_command_outputs",
++          "type": "keybinding",
++          "default": "unset",
++          "description": "Prompt for 1 to 10000 command blocks to copy from the focused pane. Only blocks delimited by retained shell prompt marks are available, and the read is limited to the latest 10000 retained rows. Uses the same endpoint and terminal support as copy_last_command_output."
++        },
+         {
+           "key": "keys.focus_pane_left",
+           "type": "keybinding",
+diff --git a/src/api/schema.rs b/src/api/schema.rs
+index 439ed3315e612467ad033bb24f678896c9ef2cd4..ee7e29e3aeb5f006ae15255bc26058ca6b49127d 100644
+--- a/src/api/schema.rs
++++ b/src/api/schema.rs
+@@ -173,6 +173,8 @@ pub enum Method {
+     PaneEditScrollback(PaneTarget),
+     #[serde(rename = "pane.selection.read")]
+     PaneSelectionRead(PaneSelectionReadParams),
++    #[serde(rename = "pane.command_blocks.read")]
++    PaneCommandBlocksRead(PaneCommandBlocksReadParams),
+     #[serde(rename = "pane.copy_motion")]
+     PaneCopyMotion(PaneCopyMotionParams),
+     #[serde(rename = "pane.copy_search")]
+diff --git a/src/api/schema/panes.rs b/src/api/schema/panes.rs
+index 9dbe0221dbbb8fb92fc6506bea7ed2efeaf728ea..29b851fa55c80ba82829c2eeb78c08a4a53e6702 100644
+--- a/src/api/schema/panes.rs
++++ b/src/api/schema/panes.rs
+@@ -255,6 +255,16 @@ pub struct PaneSelectionReadParams {
+     pub content_revision: Option<u64>,
+ }
+ 
++/// Search at most this many physical history rows for command blocks.
++/// A larger number of requested blocks cannot be meaningful.
++pub const MAX_COMMAND_BLOCK_COUNT: usize = 10_000;
++
++#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
++pub struct PaneCommandBlocksReadParams {
++    pub pane_id: String,
++    pub count: usize,
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+ #[serde(rename_all = "snake_case")]
+ pub enum PaneCopyMotion {
+diff --git a/src/api/server.rs b/src/api/server.rs
+index 0a4cfa662aa1b60d7038d51a23597114539b8c09..36376afbd2ae328178ea0b7babd0071c14c5bd71 100644
+--- a/src/api/server.rs
++++ b/src/api/server.rs
+@@ -667,6 +667,7 @@ pub(crate) fn api_method_name(method: &Method) -> &'static str {
+         Method::PaneClear(_) => "pane.clear",
+         Method::PaneEditScrollback(_) => "pane.edit_scrollback",
+         Method::PaneSelectionRead(_) => "pane.selection.read",
++        Method::PaneCommandBlocksRead(_) => "pane.command_blocks.read",
+         Method::PaneCopyMotion(_) => "pane.copy_motion",
+         Method::PaneCopySearch(_) => "pane.copy_search",
+         Method::PaneList(_) => "pane.list",
+diff --git a/src/app/api.rs b/src/app/api.rs
+index 83b0636f94c23847e99fb5ed02953dd04036d4ae..3814a360e0c2a347e7d31674537e23069faa8b68 100644
+--- a/src/app/api.rs
++++ b/src/app/api.rs
+@@ -1175,6 +1175,9 @@ impl App {
+             Method::PaneSelectionRead(params) => {
+                 return self.handle_pane_selection_read(request.id, params);
+             }
++            Method::PaneCommandBlocksRead(params) => {
++                return self.handle_pane_command_blocks_read(request.id, params);
++            }
+             Method::PaneCopyMotion(params) => {
+                 return self.handle_pane_copy_motion(request.id, params);
+             }
+diff --git a/src/app/api/panes.rs b/src/app/api/panes.rs
+index b5f3baf67db29c34060b12463dca692a0f093abf..209a76f4be10593cee255d2924595dec092b5b45 100644
+--- a/src/app/api/panes.rs
++++ b/src/app/api/panes.rs
+@@ -289,6 +289,72 @@ impl App {
+         }
+     }
+ 
++    pub(super) fn handle_pane_command_blocks_read(
++        &self,
++        id: String,
++        params: crate::api::schema::PaneCommandBlocksReadParams,
++    ) -> String {
++        use crate::api::schema::MAX_COMMAND_BLOCK_COUNT;
++        use crate::ghostty::{CommandBlocksError, MAX_CLIPBOARD_BYTES};
++
++        if !(1..=MAX_COMMAND_BLOCK_COUNT).contains(&params.count) {
++            return encode_error(
++                id,
++                "invalid_count",
++                format!("count must be between 1 and {MAX_COMMAND_BLOCK_COUNT}"),
++            );
++        }
++        let runtime = self
++            .parse_pane_id(&params.pane_id)
++            .and_then(|(ws_idx, pane_id)| {
++                self.state
++                    .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
++            });
++        let Some(runtime) = runtime else {
++            return pane_not_found(id, &params.pane_id);
++        };
++        let too_large = |id| {
++            encode_error(
++                id,
++                "command_blocks_too_large",
++                "command blocks exceed the text clipboard size limit",
++            )
++        };
++        let blocks = match runtime.command_blocks(params.count) {
++            Some(Ok(blocks)) => blocks,
++            Some(Err(CommandBlocksError::TooLarge)) => return too_large(id),
++            Some(Err(CommandBlocksError::Terminal(_))) | None => {
++                return encode_error(
++                    id,
++                    "command_blocks_unavailable",
++                    "command block text is unavailable",
++                )
++            }
++        };
++        let mut text = String::new();
++        for block in blocks {
++            if !text.is_empty() {
++                text.push_str("\n\n");
++            }
++            text.push_str("$ ");
++            text.push_str(&block.input);
++            if !block.output.is_empty() {
++                text.push('\n');
++                text.push_str(&block.output);
++            }
++        }
++        if text.len() > MAX_CLIPBOARD_BYTES {
++            return too_large(id);
++        }
++        encode_success(
++            id,
++            ResponseResult::PaneSelection {
++                pane_id: params.pane_id,
++                text,
++            },
++        )
++    }
++
+     pub(super) fn handle_pane_copy_motion(
+         &mut self,
+         id: String,
+@@ -2591,6 +2657,77 @@ mod tests {
+         );
+     }
+ 
++    fn read_command_blocks(app: &mut App, pane_id: &str, count: usize) -> String {
++        let request = serde_json::from_value(serde_json::json!({
++            "id": "req",
++            "method": "pane.command_blocks.read",
++            "params": { "pane_id": pane_id, "count": count },
++        }))
++        .unwrap();
++        app.handle_api_request(request)
++    }
++
++    #[tokio::test]
++    async fn api_command_blocks_read_returns_displayed_blocks_for_the_explicit_pane() {
++        let (mut app, public_pane_id) = app_with_test_workspace();
++        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
++        app.state.insert_test_runtime(
++            pane_id,
++            crate::terminal::TerminalRuntime::test_with_scrollback_bytes(
++                40,
++                10,
++                1_000_000,
++                b"\x1b]133;A\x07a> \x1b]133;B\x07echo hi\x1b]133;C\x07\r\nhi\r\n\x1b]133;A\x07a> \x1b]133;B\x07true\x1b]133;C\x07\r\n\x1b]133;A\x07a> \x1b]133;B\x07active",
++            ),
++        );
++        let response = read_command_blocks(&mut app, &public_pane_id, 2);
++        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
++        assert_eq!(
++            success.result,
++            ResponseResult::PaneSelection {
++                pane_id: public_pane_id,
++                text: "$ echo hi\nhi\n\n$ true".into(),
++            }
++        );
++    }
++
++    #[tokio::test]
++    async fn api_command_blocks_read_rejects_invalid_counts_and_missing_panes() {
++        let (mut app, pane_id) = app_with_test_workspace();
++        for count in [0, 10_001] {
++            let error: ErrorResponse =
++                serde_json::from_str(&read_command_blocks(&mut app, &pane_id, count)).unwrap();
++            assert_eq!(error.error.code, "invalid_count");
++        }
++        let error: ErrorResponse =
++            serde_json::from_str(&read_command_blocks(&mut app, "does-not-exist", 1)).unwrap();
++        assert_eq!(error.error.code, "pane_not_found");
++    }
++
++    #[tokio::test]
++    async fn api_command_blocks_read_returns_empty_for_unmarked_text() {
++        let (mut app, public_pane_id) = app_with_test_workspace();
++        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
++        app.state.insert_test_runtime(
++            pane_id,
++            crate::terminal::TerminalRuntime::test_with_scrollback_bytes(
++                40,
++                8,
++                1024 * 1024,
++                b"do not copy ordinary unmarked output",
++            ),
++        );
++        let response = read_command_blocks(&mut app, &public_pane_id, 1);
++        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
++        assert_eq!(
++            success.result,
++            ResponseResult::PaneSelection {
++                pane_id: public_pane_id,
++                text: String::new()
++            }
++        );
++    }
++
+     #[tokio::test]
+     async fn api_copy_motion_uses_endpoint_terminal_word_semantics() {
+         let (mut app, public_pane_id) = app_with_test_workspace();
+diff --git a/src/client/shell.rs b/src/client/shell.rs
+index 2d180443b43390cbdcd75a696159453282fa4938..265e0fc0612865260313f77b4385dcf3c55eee47 100644
+--- a/src/client/shell.rs
++++ b/src/client/shell.rs
+@@ -6,6 +6,7 @@ mod aggregate_navigation;
+ mod machine_diagnostics;
+ mod workspace_navigation;
+ use workspace_navigation::{PendingWorkspaceHighlight, WorkspaceNavigationTarget};
++mod command_blocks;
+ mod composition;
+ mod config;
+ mod context_menu;
+diff --git a/src/client/shell/actions.rs b/src/client/shell/actions.rs
+index 83819b0d1e999bcaeef432f57d855a26c2d0d198..a7bcd63938d1dbbb035dde416335a5134082a383 100644
+--- a/src/client/shell/actions.rs
++++ b/src/client/shell/actions.rs
+@@ -169,6 +169,17 @@ impl ClientShellState {
+                     }
+                     return;
+                 }
++                if matches!(
++                    action,
++                    crate::input::KeybindAction::CopyLastCommandOutput
++                        | crate::input::KeybindAction::CopyLastNCommandOutputs
++                ) {
++                    self.begin_command_block_copy(
++                        action == crate::input::KeybindAction::CopyLastNCommandOutputs,
++                        outcome,
++                    );
++                    return;
++                }
+                 if self.handle_endpoint_navigation(action, outcome) {
+                     return;
+                 }
+@@ -513,6 +524,13 @@ impl ClientShellState {
+         {
+             return (false, Vec::new());
+         }
++        if matches!(
++            &pending.kind,
++            PendingEndpointKind::CommandBlockCopy(target)
++                if !self.command_block_target_is_current(target)
++        ) {
++            return (false, Vec::new());
++        }
+         if let PendingEndpointKind::PaneLinkResolve { target } = pending.kind {
+             return self.complete_link_hover(target, result);
+         }
+@@ -654,6 +672,9 @@ impl ClientShellState {
+                     Err(_) => (true, Vec::new()),
+                 };
+             }
++            PendingEndpointKind::CommandBlockCopy(target) => {
++                return self.finish_command_block_copy(target, result);
++            }
+             PendingEndpointKind::WordSelection {
+                 pane_id,
+                 absolute_row,
+diff --git a/src/client/shell/command_blocks.rs b/src/client/shell/command_blocks.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..58ae3f64ab868f20d7aa4f492e0ecb6d0aac516a
+--- /dev/null
++++ b/src/client/shell/command_blocks.rs
+@@ -0,0 +1,166 @@
++use super::*;
++use crate::api::schema::{
++    Method, PaneCommandBlocksReadParams, ResponseResult, MAX_COMMAND_BLOCK_COUNT,
++};
++
++/// The frontend's pane and connection identity at the moment of the gesture.
++#[derive(Debug, PartialEq, Eq)]
++pub(super) struct ClientCommandBlockTarget {
++    endpoint_id: ClientEndpointId,
++    generation: Option<u64>,
++    boot_id: String,
++    pane_id: String,
++}
++
++#[derive(Debug)]
++pub(super) struct ClientCommandBlockCountOverlay {
++    target: ClientCommandBlockTarget,
++    pub(super) input: TextEditor,
++    invalid: bool,
++}
++
++impl ClientCommandBlockCountOverlay {
++    pub(super) fn title(&self) -> std::borrow::Cow<'static, str> {
++        if self.invalid {
++            format!("enter a whole number from 1 to {MAX_COMMAND_BLOCK_COUNT}").into()
++        } else {
++            "copy last N command outputs".into()
++        }
++    }
++}
++
++impl ClientShellState {
++    /// Older endpoints can omit the method list. Unlike generic actions, this
++    /// feature must wait for an explicit capability before opening a prompt.
++    fn advertises_command_blocks(&self, method: &Method) -> bool {
++        self.endpoints
++            .iter()
++            .find(|endpoint| endpoint.endpoint_id == self.active_endpoint_id)
++            .and_then(|endpoint| endpoint.methods.as_ref())
++            .is_some_and(|methods| methods.contains(crate::api::api_method_name(method)))
++    }
++
++    fn command_block_target(&self) -> Option<ClientCommandBlockTarget> {
++        if !self.endpoint_is_online(&self.active_endpoint_id) {
++            return None;
++        }
++        let snapshot = self.snapshot.as_deref()?;
++        Some(ClientCommandBlockTarget {
++            endpoint_id: self.active_endpoint_id.clone(),
++            generation: self.active_snapshot_generation,
++            boot_id: snapshot.boot_id.clone(),
++            pane_id: snapshot.focused_pane_id.clone()?,
++        })
++    }
++
++    pub(super) fn command_block_target_is_current(
++        &self,
++        target: &ClientCommandBlockTarget,
++    ) -> bool {
++        self.command_block_target().as_ref() == Some(target)
++    }
++
++    /// Capture the target before opening the dialog, not when its count is read.
++    pub(super) fn begin_command_block_copy(
++        &mut self,
++        prompt: bool,
++        outcome: &mut ClientShellInput,
++    ) {
++        let Some(target) = self.command_block_target() else {
++            return;
++        };
++        let method = target.read_method(1);
++        if !self.advertises_command_blocks(&method) {
++            self.set_endpoint_error("This server does not support copying command blocks.");
++            outcome.repaint = true;
++            return;
++        }
++        if prompt {
++            self.overlay = Some(ClientShellOverlay::CommandBlockCount(
++                ClientCommandBlockCountOverlay {
++                    target,
++                    input: TextEditor::new("1", true),
++                    invalid: false,
++                },
++            ));
++            outcome.repaint = true;
++        } else {
++            self.push_endpoint_method_with_kind(
++                method,
++                PendingEndpointKind::CommandBlockCopy(target),
++                outcome,
++            );
++        }
++    }
++
++    pub(super) fn accept_command_block_count(&mut self, outcome: &mut ClientShellInput) {
++        let Some(ClientShellOverlay::CommandBlockCount(prompt)) = self.overlay.as_mut() else {
++            return;
++        };
++        let value = prompt.input.trim();
++        let count = value
++            .bytes()
++            .all(|byte| byte.is_ascii_digit())
++            .then(|| value.parse::<usize>().ok())
++            .flatten()
++            .filter(|count| (1..=MAX_COMMAND_BLOCK_COUNT).contains(count));
++        let Some(count) = count else {
++            prompt.invalid = true;
++            outcome.repaint = true;
++            return;
++        };
++        let Some(ClientShellOverlay::CommandBlockCount(prompt)) = self.overlay.take() else {
++            return;
++        };
++        outcome.repaint = true;
++        let method = prompt.target.read_method(count);
++        if !self.command_block_target_is_current(&prompt.target)
++            || !self.advertises_command_blocks(&method)
++        {
++            self.set_endpoint_error("The command-copy target is no longer available.");
++            return;
++        }
++        self.push_endpoint_method_with_kind(
++            method,
++            PendingEndpointKind::CommandBlockCopy(prompt.target),
++            outcome,
++        );
++    }
++
++    /// Export a correlated reply only to this frontend and only while its
++    /// original target is still current. Never hand these bytes to a host
++    /// clipboard program, which might run on the server under transports like ET.
++    pub(super) fn finish_command_block_copy(
++        &mut self,
++        target: ClientCommandBlockTarget,
++        result: Result<ResponseResult, ClientShellEndpointError>,
++    ) -> (bool, Vec<ClientShellAction>) {
++        match result {
++            Ok(ResponseResult::PaneSelection { pane_id, text }) if pane_id == target.pane_id => {
++                if text.is_empty() {
++                    self.set_endpoint_error("No command blocks are available.");
++                    return (true, Vec::new());
++                }
++                let repaint = self.show_copy_feedback(std::time::Instant::now());
++                (
++                    repaint,
++                    vec![ClientShellAction::TerminalClipboardWrite(text.into_bytes())],
++                )
++            }
++            Ok(_) => {
++                self.set_endpoint_error("Server returned an unexpected command-block result.");
++                (true, Vec::new())
++            }
++            Err(_) => (true, Vec::new()),
++        }
++    }
++}
++
++impl ClientCommandBlockTarget {
++    fn read_method(&self, count: usize) -> Method {
++        Method::PaneCommandBlocksRead(PaneCommandBlocksReadParams {
++            pane_id: self.pane_id.clone(),
++            count,
++        })
++    }
++}
+diff --git a/src/client/shell/input.rs b/src/client/shell/input.rs
+index ee92d590993d2078c258562a352d15911f3fa5a4..057843a7af19c9673a1e107ed176e48889b33a6c 100644
+--- a/src/client/shell/input.rs
++++ b/src/client/shell/input.rs
+@@ -567,6 +567,7 @@ impl ClientShellState {
+         matches!(
+             self.overlay.as_ref(),
+             Some(ClientShellOverlay::Rename(_))
++                | Some(ClientShellOverlay::CommandBlockCount(_))
+                 | Some(ClientShellOverlay::WorktreeCreate(
+                     ClientWorktreeCreateOverlay {
+                         creating: false,
+diff --git a/src/client/shell/mouse.rs b/src/client/shell/mouse.rs
+index 8e873d68e9229c082942b58ce63723bf4eb00177..637d2c3e76b08db0d808aa84599b58ab3a29f59b 100644
+--- a/src/client/shell/mouse.rs
++++ b/src/client/shell/mouse.rs
+@@ -1721,14 +1721,22 @@ impl ClientShellState {
+             if super::contains(self.hits.overlay_primary, point) {
+                 match self.overlay.as_ref() {
+                     Some(ClientShellOverlay::Rename(_)) => self.save_rename_overlay(outcome),
++                    Some(ClientShellOverlay::CommandBlockCount(_)) => {
++                        self.accept_command_block_count(outcome);
++                    }
+                     Some(ClientShellOverlay::ConfirmClose(_)) => {
+                         self.accept_close_confirmation(outcome);
+                     }
+                     _ => {}
+                 }
+             } else if super::contains(self.hits.overlay_clear, point) {
+-                if let Some(ClientShellOverlay::Rename(rename)) = self.overlay.as_mut() {
+-                    rename.input.clear();
++                let input = match self.overlay.as_mut() {
++                    Some(ClientShellOverlay::Rename(rename)) => Some(&mut rename.input),
++                    Some(ClientShellOverlay::CommandBlockCount(prompt)) => Some(&mut prompt.input),
++                    _ => None,
++                };
++                if let Some(input) = input {
++                    input.clear();
+                     outcome.repaint = true;
+                 }
+             } else {
+diff --git a/src/client/shell/overlay_input.rs b/src/client/shell/overlay_input.rs
+index 7f797ef7fda139b5c90fb497b2ef72e1464dc57b..6f784e4bd2784d9b2c928373ae09892e4604bb4d 100644
+--- a/src/client/shell/overlay_input.rs
++++ b/src/client/shell/overlay_input.rs
+@@ -453,6 +453,10 @@ impl ClientShellState {
+                 rename.input.insert(text);
+                 true
+             }
++            Some(ClientShellOverlay::CommandBlockCount(prompt)) => {
++                prompt.input.insert(text);
++                true
++            }
+             Some(ClientShellOverlay::Help(help)) if help.search_focused => {
+                 if help.query.insert(text) {
+                     help.scroll = 0;
+@@ -895,11 +899,17 @@ impl ClientShellState {
+             return;
+         }
+ 
+-        let Some(ClientShellOverlay::Rename(rename)) = self.overlay.as_mut() else {
+-            return;
++        let (input, is_count_prompt) = match self.overlay.as_mut() {
++            Some(ClientShellOverlay::Rename(rename)) => (&mut rename.input, false),
++            Some(ClientShellOverlay::CommandBlockCount(prompt)) => (&mut prompt.input, true),
++            _ => return,
+         };
+         if key.code == KeyCode::Enter {
+-            self.save_rename_overlay(outcome);
++            if is_count_prompt {
++                self.accept_command_block_count(outcome);
++            } else {
++                self.save_rename_overlay(outcome);
++            }
+             return;
+         }
+         if key.code == KeyCode::Esc {
+@@ -912,20 +922,20 @@ impl ClientShellState {
+             .as_deref()
+             .is_some_and(|text| !text.is_empty())
+         {
+-            outcome.repaint |= rename.input.handle_key(key).is_some();
++            outcome.repaint |= input.handle_key(key).is_some();
+             return;
+         }
+         if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
+-            rename.input.clear();
++            input.clear();
+             outcome.repaint = true;
+             return;
+         }
+         if key.code == KeyCode::Backspace && key.modifiers.contains(KeyModifiers::SUPER) {
+-            rename.input.clear();
++            input.clear();
+             outcome.repaint = true;
+             return;
+         }
+-        if rename.input.handle_key(key).is_some() {
++        if input.handle_key(key).is_some() {
+             outcome.repaint = true;
+         }
+     }
+diff --git a/src/client/shell/overlays.rs b/src/client/shell/overlays.rs
+index f26cc6e4e64b411f07c4007f22ad16ca1cb9e73c..6a16e8102c3bf2f8ce6732ab18d58bdfc3e36ba9 100644
+--- a/src/client/shell/overlays.rs
++++ b/src/client/shell/overlays.rs
+@@ -61,7 +61,10 @@ pub(crate) fn render_client_overlay(
+         ClientShellOverlay::ReleaseNotes(v) => {
+             render_release_notes_overlay(b, v, &s.update_install_command, p)
+         }
+-        ClientShellOverlay::Rename(v) => render_rename_overlay(b, v, p),
++        ClientShellOverlay::Rename(v) => render_text_prompt(b, v.title, &v.input, " ↵ save ", p),
++        ClientShellOverlay::CommandBlockCount(v) => {
++            render_text_prompt(b, &v.title(), &v.input, " ↵ copy ", p)
++        }
+         ClientShellOverlay::ConfirmClose(v) => render_confirm_close_overlay(b, v, p),
+         ClientShellOverlay::Help(v) => render_help_overlay(b, v, k, p),
+         ClientShellOverlay::Navigator(v) => {
+@@ -641,9 +644,11 @@ fn render_onboarding_overlay(
+     })
+ }
+ 
+-fn render_rename_overlay(
++fn render_text_prompt(
+     b: &mut Buffer,
+-    v: &ClientRenameOverlay,
++    title: &str,
++    editor: &TextEditor,
++    primary_label: &str,
+     p: &Palette,
+ ) -> Option<OverlayRender> {
+     let q = popup(b.area, 56, 7)?;
+@@ -653,7 +658,7 @@ fn render_rename_overlay(
+         i.x,
+         i.y,
+         i.width,
+-        v.title,
++        title,
+         Style::default()
+             .fg(p.text)
+             .bg(p.panel_bg)
+@@ -664,17 +669,17 @@ fn render_rename_overlay(
+     let cursor = text_editor::render(
+         b,
+         Rect::new(input.x + 1, input.y, input.width.saturating_sub(1), 1),
+-        &v.input,
++        editor,
+         Style::default().fg(p.text).bg(p.surface0),
+     );
+     let rs = row(i, &[8, 10, 12], 2, 3);
+-    let [save, clear, cancel] = rs.as_slice() else {
++    let [primary, clear, cancel] = rs.as_slice() else {
+         return None;
+     };
+     button(
+         b,
+-        *save,
+-        " ↵ save ",
++        *primary,
++        primary_label,
+         Style::default()
+             .fg(contrast(p))
+             .bg(p.accent)
+@@ -688,7 +693,7 @@ fn render_rename_overlay(
+     button(b, *cancel, " esc cancel ", n);
+     Some(OverlayRender {
+         area: q,
+-        primary: *save,
++        primary: *primary,
+         clear: *clear,
+         cancel: *cancel,
+         navigator_popup: Rect::default(),
+diff --git a/src/client/shell/state.rs b/src/client/shell/state.rs
+index 5a732920c22fd6cde39f8a2193b560a2149068f4..154b53bb05c807f798a7aa7d6073ac49e59e201b 100644
+--- a/src/client/shell/state.rs
++++ b/src/client/shell/state.rs
+@@ -247,6 +247,7 @@ pub(crate) enum ClientShellAction {
+         request: Box<crate::api::schema::Request>,
+     },
+     ClipboardWrite(Vec<u8>),
++    TerminalClipboardWrite(Vec<u8>),
+     OpenSafeWebUrl(String),
+     ActivateEndpoint {
+         endpoint_id: ClientEndpointId,
+@@ -282,6 +283,7 @@ pub(super) enum ClientShellOverlayKind {
+     ProductAnnouncement,
+     ReleaseNotes,
+     Rename,
++    CommandBlockCount,
+     ConfirmClose,
+     Help,
+     Navigator,
+@@ -585,6 +587,7 @@ pub(super) enum ClientShellOverlay {
+     ProductAnnouncement(crate::app::state::ProductAnnouncementState),
+     ReleaseNotes(crate::app::state::ReleaseNotesState),
+     Rename(ClientRenameOverlay),
++    CommandBlockCount(super::command_blocks::ClientCommandBlockCountOverlay),
+     ConfirmClose(ClientConfirmCloseOverlay),
+     Help(ClientHelpOverlay),
+     Navigator(ClientNavigatorOverlay),
+@@ -603,6 +606,7 @@ impl ClientShellOverlay {
+             Self::ProductAnnouncement(_) => ClientShellOverlayKind::ProductAnnouncement,
+             Self::ReleaseNotes(_) => ClientShellOverlayKind::ReleaseNotes,
+             Self::Rename(_) => ClientShellOverlayKind::Rename,
++            Self::CommandBlockCount(_) => ClientShellOverlayKind::CommandBlockCount,
+             Self::ConfirmClose(_) => ClientShellOverlayKind::ConfirmClose,
+             Self::Help(_) => ClientShellOverlayKind::Help,
+             Self::Navigator(_) => ClientShellOverlayKind::Navigator,
+@@ -643,6 +647,7 @@ pub(super) enum PendingEndpointKind {
+         forced: bool,
+     },
+     SelectionCopy,
++    CommandBlockCopy(super::command_blocks::ClientCommandBlockTarget),
+     PaneScroll {
+         pane_id: String,
+         serial: u64,
+diff --git a/src/client/shell/tests/copy.rs b/src/client/shell/tests/copy.rs
+index 317950cfc3300219f1ee0df40675ca0353f4b14b..a65326054a9546accdf3a4d7644d674736facf1d 100644
+--- a/src/client/shell/tests/copy.rs
++++ b/src/client/shell/tests/copy.rs
+@@ -1,5 +1,204 @@
+ use super::*;
+ 
++fn command_block_state(methods: Option<Vec<String>>) -> ClientShellState {
++    let config: Config = toml::from_str(
++        "[keys]\ncopy_last_command_output = 'prefix+o'\n\
++         copy_last_n_command_outputs = 'prefix+shift+o'\n",
++    )
++    .unwrap();
++    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
++    state.set_endpoint_snapshot_for_generation(&ClientEndpointId::Local, 1, Box::new(snapshot()));
++    state.set_pane_surface(surface());
++    state.set_endpoint_methods(methods);
++    state
++}
++
++fn press_command_copy(state: &mut ClientShellState, multiple: bool) -> ClientShellInput {
++    let (key, modifiers) = if multiple {
++        (KeyCode::Char('O'), KeyModifiers::SHIFT)
++    } else {
++        (KeyCode::Char('o'), KeyModifiers::empty())
++    };
++    state.handle_raw_events(vec![
++        RawInputEvent::Key(crate::input::TerminalKey::new(
++            KeyCode::Char('b'),
++            KeyModifiers::CONTROL,
++        )),
++        RawInputEvent::Key(crate::input::TerminalKey::new(key, modifiers)),
++    ])
++}
++
++fn press_count_key(state: &mut ClientShellState, key: KeyCode) -> ClientShellInput {
++    state.handle_raw_events(vec![RawInputEvent::Key(crate::input::TerminalKey::new(
++        key,
++        KeyModifiers::empty(),
++    ))])
++}
++
++fn advertised_command_blocks() -> Option<Vec<String>> {
++    Some(vec!["pane.command_blocks.read".into()])
++}
++
++fn assert_command_blocks_request(outcome: ClientShellInput, count: usize) -> String {
++    let [ClientShellAction::Endpoint { request, .. }] = &outcome.actions[..] else {
++        panic!(
++            "expected one request owned by the invoking frontend: {:?}",
++            outcome.actions
++        );
++    };
++    let frame = serde_json::to_value(request).unwrap();
++    assert_eq!(frame["method"], "pane.command_blocks.read");
++    assert_eq!(
++        frame["params"],
++        serde_json::json!({"pane_id": "pane_1", "count": count})
++    );
++    request.id.clone()
++}
++
++#[test]
++fn command_blocks_single_binding_targets_the_current_pane() {
++    let mut state = command_block_state(advertised_command_blocks());
++    assert_command_blocks_request(press_command_copy(&mut state, false), 1);
++}
++
++#[test]
++fn command_blocks_count_prompt_submits_the_edited_count() {
++    let mut state = command_block_state(advertised_command_blocks());
++    assert!(press_command_copy(&mut state, true).actions.is_empty());
++    assert!(state.insert_overlay_text("10000"));
++    assert_command_blocks_request(press_count_key(&mut state, KeyCode::Enter), 10_000);
++}
++
++#[test]
++fn command_blocks_count_prompt_rejects_invalid_input_without_requesting_copy() {
++    for invalid in ["0", "10001", "-1", "three", "9999999999999999999999999"] {
++        let mut state = command_block_state(advertised_command_blocks());
++        press_command_copy(&mut state, true);
++        assert!(state.insert_overlay_text(invalid));
++        assert!(press_count_key(&mut state, KeyCode::Enter)
++            .actions
++            .is_empty());
++        assert!(
++            state.overlay.is_some(),
++            "leave the prompt open to correct {invalid:?}"
++        );
++        assert!(press_count_key(&mut state, KeyCode::Esc).actions.is_empty());
++        assert!(state.overlay.is_none());
++    }
++}
++
++#[test]
++fn command_blocks_only_uses_positively_advertised_methods() {
++    for methods in [None, Some(vec!["pane.selection.read".into()])] {
++        let mut state = command_block_state(methods);
++        for multiple in [false, true] {
++            assert!(press_command_copy(&mut state, multiple).actions.is_empty());
++            assert!(state.overlay.is_none());
++        }
++    }
++}
++
++#[test]
++fn command_blocks_prompt_does_not_copy_after_the_origin_pane_changes() {
++    let mut state = command_block_state(advertised_command_blocks());
++    press_command_copy(&mut state, true);
++    assert!(state.insert_overlay_text("2"));
++    let mut changed = snapshot();
++    changed.revision += 1;
++    changed.focused_pane_id = Some("pane_2".into());
++    changed.panes[0].pane_id = "pane_2".into();
++    state.set_endpoint_snapshot_for_generation(&ClientEndpointId::Local, 1, Box::new(changed));
++    assert!(press_count_key(&mut state, KeyCode::Enter)
++        .actions
++        .is_empty());
++}
++
++#[test]
++fn command_blocks_prompt_does_not_follow_a_new_connection_to_the_same_pane() {
++    let mut state = command_block_state(advertised_command_blocks());
++    press_command_copy(&mut state, true);
++    assert!(state.insert_overlay_text("2"));
++    state.set_endpoint_snapshot_for_generation(&ClientEndpointId::Local, 2, Box::new(snapshot()));
++    assert!(press_count_key(&mut state, KeyCode::Enter)
++        .actions
++        .is_empty());
++}
++
++#[test]
++fn command_blocks_never_copies_a_reply_naming_another_pane() {
++    let mut state = command_block_state(advertised_command_blocks());
++    let request_id = assert_command_blocks_request(press_command_copy(&mut state, false), 1);
++    let (_, actions) = state.handle_endpoint_result(
++        "boot-1",
++        &request_id,
++        Ok(crate::api::schema::ResponseResult::PaneSelection {
++            pane_id: "pane_2".into(),
++            text: "another pane's output".into(),
++        }),
++    );
++    assert!(actions.is_empty());
++}
++
++#[test]
++fn command_blocks_never_copies_from_an_old_connection() {
++    let mut state = command_block_state(advertised_command_blocks());
++    let request_id = assert_command_blocks_request(press_command_copy(&mut state, false), 1);
++    state.set_endpoint_snapshot_for_generation(&ClientEndpointId::Local, 2, Box::new(snapshot()));
++    let (_, actions) = state.handle_endpoint_result(
++        "boot-1",
++        &request_id,
++        Ok(crate::api::schema::ResponseResult::PaneSelection {
++            pane_id: "pane_1".into(),
++            text: "old-connection output".into(),
++        }),
++    );
++    assert!(actions.is_empty());
++}
++
++#[test]
++fn command_blocks_drops_errors_from_an_old_connection() {
++    let mut state = command_block_state(advertised_command_blocks());
++    let request_id = assert_command_blocks_request(press_command_copy(&mut state, false), 1);
++    state.set_endpoint_snapshot_for_generation(&ClientEndpointId::Local, 2, Box::new(snapshot()));
++    let (repaint, actions) = state.handle_endpoint_result(
++        "boot-1",
++        &request_id,
++        Err(ClientShellEndpointError {
++            code: Some("endpoint_timeout".into()),
++            message: "old connection timed out".into(),
++        }),
++    );
++    assert!(!repaint);
++    assert!(actions.is_empty());
++    assert!(state.visible_endpoint_notice.is_none());
++}
++
++#[test]
++fn command_blocks_writes_to_the_requesting_terminal_without_using_the_host_clipboard() {
++    let mut requester = command_block_state(advertised_command_blocks());
++    let mut observer = command_block_state(advertised_command_blocks());
++    let request_id = assert_command_blocks_request(press_command_copy(&mut requester, false), 1);
++    let result = || {
++        Ok(crate::api::schema::ResponseResult::PaneSelection {
++            pane_id: "pane_1".into(),
++            text: "completed output".into(),
++        })
++    };
++    assert!(observer
++        .handle_endpoint_result("boot-1", &request_id, result())
++        .1
++        .is_empty());
++    let (_, actions) = requester.handle_endpoint_result("boot-1", &request_id, result());
++    assert!(matches!(
++        &actions[..],
++        [ClientShellAction::TerminalClipboardWrite(bytes)] if bytes == b"completed output"
++    ));
++    assert!(requester
++        .handle_endpoint_result("boot-1", &request_id, result())
++        .1
++        .is_empty());
++}
++
+ #[test]
+ fn pasted_help_and_copy_queries_normalize_single_line_text() {
+     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+diff --git a/src/client/shell/worktrees.rs b/src/client/shell/worktrees.rs
+index 56c554c8f7e37a1fe0df125169645e2283df2baa..bcb57fe46f58fa6fa13317226eb4767d5bae1016 100644
+--- a/src/client/shell/worktrees.rs
++++ b/src/client/shell/worktrees.rs
+@@ -534,6 +534,7 @@ impl ClientShellState {
+                 | PendingEndpointKind::IntegrationList
+                 | PendingEndpointKind::IntegrationInstall
+                 | PendingEndpointKind::SelectionCopy
++                | PendingEndpointKind::CommandBlockCopy(_)
+                 | PendingEndpointKind::PaneScroll { .. }
+                 | PendingEndpointKind::WordSelection { .. }
+                 | PendingEndpointKind::PaneLinkActivate { .. }
+diff --git a/src/client/shell_runtime.rs b/src/client/shell_runtime.rs
+index 66a418642d3dd7823c41f54a6b76c80725dbb00a..ddf6aa52d678ce438f1e3440ce403d6fee222837 100644
+--- a/src/client/shell_runtime.rs
++++ b/src/client/shell_runtime.rs
+@@ -36,6 +36,9 @@ pub(super) fn dispatch_client_shell_actions(
+             shell::ClientShellAction::ClipboardWrite(bytes) => {
+                 crate::selection::write_osc52_bytes(&bytes);
+             }
++            shell::ClientShellAction::TerminalClipboardWrite(bytes) => {
++                crate::selection::write_terminal_osc52_bytes(&bytes);
++            }
+             shell::ClientShellAction::ActivateEndpoint {
+                 endpoint_id,
+                 target,
+diff --git a/src/config/keybinds.rs b/src/config/keybinds.rs
+index 276764a603ba301224388f4dfba115515d1a9106..80608c27db1ef405481054593d7786b46a8c13b0 100644
+--- a/src/config/keybinds.rs
++++ b/src/config/keybinds.rs
+@@ -382,6 +382,8 @@ pub struct Keybinds {
+     pub edit_scrollback: ActionKeybinds,
+     pub clear_pane: ActionKeybinds,
+     pub copy_mode: ActionKeybinds,
++    pub copy_last_command_output: ActionKeybinds,
++    pub copy_last_n_command_outputs: ActionKeybinds,
+     pub focus_pane_left: ActionKeybinds,
+     pub focus_pane_down: ActionKeybinds,
+     pub focus_pane_up: ActionKeybinds,
+@@ -565,6 +567,8 @@ impl Config {
+             edit_scrollback: empty_action!(),
+             clear_pane: empty_action!(),
+             copy_mode: empty_action!(),
++            copy_last_command_output: empty_action!(),
++            copy_last_n_command_outputs: empty_action!(),
+             focus_pane_left: empty_action!(),
+             focus_pane_down: empty_action!(),
+             focus_pane_up: empty_action!(),
+@@ -713,6 +717,16 @@ impl Config {
+             apply_action!(keybinds.edit_scrollback, edit_scrollback, source);
+             apply_action!(keybinds.clear_pane, clear_pane, source);
+             apply_action!(keybinds.copy_mode, copy_mode, source);
++            apply_action!(
++                keybinds.copy_last_command_output,
++                copy_last_command_output,
++                source
++            );
++            apply_action!(
++                keybinds.copy_last_n_command_outputs,
++                copy_last_n_command_outputs,
++                source
++            );
+             apply_action!(keybinds.focus_pane_left, focus_pane_left, source);
+             apply_action!(keybinds.focus_pane_down, focus_pane_down, source);
+             apply_action!(keybinds.focus_pane_up, focus_pane_up, source);
+@@ -1694,6 +1708,13 @@ next_tab = "prefix+n"
+         assert!(kb.remove_worktree.bindings.is_empty());
+     }
+ 
++    #[test]
++    fn command_blocks_bindings_are_unbound_by_default() {
++        let keybinds = Config::default().keybinds();
++        assert!(binding_triggers(&keybinds.copy_last_command_output).is_empty());
++        assert!(binding_triggers(&keybinds.copy_last_n_command_outputs).is_empty());
++    }
++
+     #[test]
+     fn copy_mode_uses_tmux_prefix_bracket_by_default() {
+         let kb = Config::default().keybinds();
+diff --git a/src/config/model.rs b/src/config/model.rs
+index 29802fd9fa441ac9af2d308b292956b3cfad4567..db81035b99003bc28d4fedfbd8735a86a5b5b3dd 100644
+--- a/src/config/model.rs
++++ b/src/config/model.rs
+@@ -412,6 +412,10 @@ pub struct KeysConfig {
+     pub clear_pane: BindingConfig,
+     /// Enter keyboard copy mode for the focused pane. Default: "prefix+[".
+     pub copy_mode: BindingConfig,
++    /// Copy the last prompt-delimited command block in the focused pane.
++    pub copy_last_command_output: BindingConfig,
++    /// Prompt for a count of prompt-delimited command blocks to copy.
++    pub copy_last_n_command_outputs: BindingConfig,
+     /// Focus the pane to the left. Default: "prefix+h".
+     pub focus_pane_left: BindingConfig,
+     /// Focus the pane below. Default: "prefix+j".
+@@ -550,6 +554,10 @@ pub(crate) struct KeysConfigOverlay {
+     #[serde(skip_serializing_if = "Option::is_none")]
+     copy_mode: Option<BindingConfig>,
+     #[serde(skip_serializing_if = "Option::is_none")]
++    copy_last_command_output: Option<BindingConfig>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    copy_last_n_command_outputs: Option<BindingConfig>,
++    #[serde(skip_serializing_if = "Option::is_none")]
+     focus_pane_left: Option<BindingConfig>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     focus_pane_down: Option<BindingConfig>,
+@@ -682,6 +690,8 @@ impl<'de> Deserialize<'de> for KeysConfig {
+         apply_field!(edit_scrollback);
+         apply_field!(clear_pane);
+         apply_field!(copy_mode);
++        apply_field!(copy_last_command_output);
++        apply_field!(copy_last_n_command_outputs);
+         apply_field!(focus_pane_left);
+         apply_field!(focus_pane_down);
+         apply_field!(focus_pane_up);
+@@ -787,6 +797,11 @@ impl KeysConfig {
+         copy_effective_action_field!(edit_scrollback, keybinds.edit_scrollback);
+         copy_effective_action_field!(clear_pane, keybinds.clear_pane);
+         copy_effective_action_field!(copy_mode, keybinds.copy_mode);
++        copy_effective_action_field!(copy_last_command_output, keybinds.copy_last_command_output);
++        copy_effective_action_field!(
++            copy_last_n_command_outputs,
++            keybinds.copy_last_n_command_outputs
++        );
+         copy_effective_action_field!(focus_pane_left, keybinds.focus_pane_left);
+         copy_effective_action_field!(focus_pane_down, keybinds.focus_pane_down);
+         copy_effective_action_field!(focus_pane_up, keybinds.focus_pane_up);
+@@ -1159,6 +1174,8 @@ impl Default for KeysConfig {
+             edit_scrollback: BindingConfig::one("prefix+e"),
+             clear_pane: BindingConfig::default(),
+             copy_mode: BindingConfig::one("prefix+["),
++            copy_last_command_output: BindingConfig::empty(),
++            copy_last_n_command_outputs: BindingConfig::empty(),
+             focus_pane_left: BindingConfig::one("prefix+h"),
+             focus_pane_down: BindingConfig::one("prefix+j"),
+             focus_pane_up: BindingConfig::one("prefix+k"),
+diff --git a/src/input/keybind_help.rs b/src/input/keybind_help.rs
+index 8007948881d73db1be6a649af466aa1b1c6bffde..c307fb38dc4f825b29a630d7cf729fcf7535693b 100644
+--- a/src/input/keybind_help.rs
++++ b/src/input/keybind_help.rs
+@@ -173,6 +173,14 @@ pub(crate) fn keybind_help_groups(
+                 entry(binding_label(&keybinds.edit_scrollback), "edit scrollback"),
+                 entry(binding_label(&keybinds.clear_pane), "clear pane"),
+                 entry(binding_label(&keybinds.copy_mode), "copy mode"),
++                entry(
++                    binding_label(&keybinds.copy_last_command_output),
++                    "copy last command output",
++                ),
++                entry(
++                    binding_label(&keybinds.copy_last_n_command_outputs),
++                    "copy last N command outputs",
++                ),
+                 entry(binding_label(&keybinds.zoom), "zoom pane"),
+                 entry(binding_label(&keybinds.resize_mode), "resize mode"),
+                 entry(
+diff --git a/src/input/keybindings.rs b/src/input/keybindings.rs
+index 9ffce2eefe84f43146c291bd9e9d2b41db276e79..69ea89aa626e8c543cdad396aba07ad33b973b02 100644
+--- a/src/input/keybindings.rs
++++ b/src/input/keybindings.rs
+@@ -54,6 +54,8 @@ pub(crate) enum KeybindAction {
+     EditScrollback,
+     ClearPane,
+     CopyMode,
++    CopyLastCommandOutput,
++    CopyLastNCommandOutputs,
+     Zoom,
+     EnterResizeMode,
+     ResizePaneLeft,
+@@ -123,6 +125,14 @@ pub(crate) fn resolve_non_indexed_action(
+         (&keybinds.edit_scrollback, KeybindAction::EditScrollback),
+         (&keybinds.clear_pane, KeybindAction::ClearPane),
+         (&keybinds.copy_mode, KeybindAction::CopyMode),
++        (
++            &keybinds.copy_last_command_output,
++            KeybindAction::CopyLastCommandOutput,
++        ),
++        (
++            &keybinds.copy_last_n_command_outputs,
++            KeybindAction::CopyLastNCommandOutputs,
++        ),
+         (&keybinds.focus_pane_left, KeybindAction::FocusPaneLeft),
+         (&keybinds.focus_pane_down, KeybindAction::FocusPaneDown),
+         (&keybinds.focus_pane_up, KeybindAction::FocusPaneUp),
+diff --git a/src/pane.rs b/src/pane.rs
+index f80baeb82a158e7b2b1f1bc74a2bde62403678e4..ca3a9c960caee79f2cb0473eb63dd383ba8e8fc7 100644
+--- a/src/pane.rs
++++ b/src/pane.rs
+@@ -3583,6 +3583,15 @@ impl PaneRuntime {
+         result
+     }
+ 
++    pub(crate) fn command_blocks(
++        &self,
++        count: usize,
++    ) -> Option<Result<Vec<crate::ghostty::CommandBlock>, crate::ghostty::CommandBlocksError>> {
++        let result = self.terminal.command_blocks(count);
++        self.compression.wake();
++        result
++    }
++
+     pub fn render(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
+         self.terminal.render(frame, area, show_cursor);
+     }
+diff --git a/src/pane/terminal.rs b/src/pane/terminal.rs
+index 93663813cf16a9a6212221becc62c728794c313e..3a4f6d30f666a916b20604c7749978986017e916 100644
+--- a/src/pane/terminal.rs
++++ b/src/pane/terminal.rs
+@@ -545,6 +545,13 @@ impl PaneTerminal {
+         self.ghostty.extract_selection(selection)
+     }
+ 
++    pub(crate) fn command_blocks(
++        &self,
++        count: usize,
++    ) -> Option<Result<Vec<crate::ghostty::CommandBlock>, crate::ghostty::CommandBlocksError>> {
++        self.ghostty.command_blocks(count)
++    }
++
+     pub fn render(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
+         self.ghostty.render(frame, area, show_cursor);
+     }
+@@ -2314,6 +2321,19 @@ impl GhosttyPaneTerminal {
+             .and_then(|mut core| ghostty_extract_selection(&mut core, selection).ok())
+     }
+ 
++    /// Read a single coherent grid snapshot while the pane cannot mutate it.
++    pub(crate) fn command_blocks(
++        &self,
++        count: usize,
++    ) -> Option<Result<Vec<crate::ghostty::CommandBlock>, crate::ghostty::CommandBlocksError>> {
++        let core = self.core.lock().ok()?;
++        Some(core.terminal.command_blocks(
++            count,
++            crate::api::schema::MAX_COMMAND_BLOCK_COUNT,
++            crate::ghostty::MAX_CLIPBOARD_BYTES,
++        ))
++    }
++
+     pub fn visible_hyperlinks(&self, area: Rect) -> Vec<((u16, u16), String, String)> {
+         self.core
+             .lock()
+diff --git a/src/selection.rs b/src/selection.rs
+index 9b47b2e06c24c2037fc78ab13d09c978305c8de5..05edcf18a112708240b54834581dd958fac0bd50 100644
+--- a/src/selection.rs
++++ b/src/selection.rs
+@@ -370,12 +370,17 @@ pub fn write_osc52_bytes(bytes: &[u8]) -> bool {
+     if !prefer_osc52 && crate::platform::write_clipboard(bytes) {
+         true
+     } else {
+-        let sequence = osc52_sequence(bytes);
+-        let mut stdout = std::io::stdout();
+-        stdout.write_all(sequence.as_bytes()).is_ok() && stdout.flush().is_ok()
++        write_terminal_osc52_bytes(bytes)
+     }
+ }
+ 
++/// Write to this client's terminal, even when SSH transport isn't in its environment.
++pub(crate) fn write_terminal_osc52_bytes(bytes: &[u8]) -> bool {
++    let sequence = osc52_sequence(bytes);
++    let mut stdout = std::io::stdout().lock();
++    stdout.write_all(sequence.as_bytes()).is_ok() && stdout.flush().is_ok()
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/src/server/client_commands.rs b/src/server/client_commands.rs
+index 87824c85d6a5ed82e373955acc87b35e7a430bfe..6ac3edc84ba4326ca0420261bf79ece36c2387e1 100644
+--- a/src/server/client_commands.rs
++++ b/src/server/client_commands.rs
+@@ -20,6 +20,7 @@ const CLIENT_SHELL_METHODS: &[&str] = &[
+     "layout.set_split_ratio",
+     "pane.clear",
+     "pane.close",
++    "pane.command_blocks.read",
+     "pane.copy_motion",
+     "pane.copy_search",
+     "pane.edit_scrollback",
+@@ -293,6 +294,10 @@ mod tests {
+             actual.remove("pane.clear").as_deref(),
+             Some("0301d288ba198ddaa427dd7421c71911cccaf4ea03544531efa8b67ca21b08f6")
+         );
++        assert_eq!(
++            actual.remove("pane.command_blocks.read").as_deref(),
++            Some("790025d5e8c6dd7362728d1beda0800343ad67260255263c4b854ef27917029c")
++        );
+         assert_eq!(
+             actual.remove("pane.link.resolve").as_deref(),
+             Some("f5e4a3e01453ae7b188f127ce951c12c20e0bebcc17cc364eeb6d1a01fd5bf81")
+diff --git a/src/terminal/runtime.rs b/src/terminal/runtime.rs
+index 23b61da26a7ade005ac6263e87b2becdebd225d2..8e920b4f05ecb143751eea2857029155cb6d6a67 100644
+--- a/src/terminal/runtime.rs
++++ b/src/terminal/runtime.rs
+@@ -419,6 +419,13 @@ impl TerminalRuntime {
+         self.0.extract_selection(selection)
+     }
+ 
++    pub(crate) fn command_blocks(
++        &self,
++        count: usize,
++    ) -> Option<Result<Vec<crate::ghostty::CommandBlock>, crate::ghostty::CommandBlocksError>> {
++        self.0.command_blocks(count)
++    }
++
+     pub fn render(&self, frame: &mut Frame, area: Rect, show_cursor: bool) {
+         self.0.render(frame, area, show_cursor);
+     }

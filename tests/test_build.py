@@ -32,7 +32,7 @@ class BuildTests(unittest.TestCase):
         self.plan = build.load_plan(Path(__file__).resolve().parents[1] / "build.lock")
         self.plan["upstream"]["commit"] = base
         self.plan["patches"] = [{"commit": first, "pr": 5457}, {"commit": second, "pr": 5457}]
-        self.plan.pop("display_patch_sha256", None)
+        self.plan["local_patches"] = []
         self.plan["publisher"] = "cgraf78"
         self.plan["release"] = "v0.9.5-pr5457.2"
 
@@ -65,30 +65,66 @@ class BuildTests(unittest.TestCase):
             build.prepare(self.plan, self.repo, self.repo.as_uri())
         self.assertEqual((self.repo / "fixture").read_text(), "three\n")
 
-    def display_patch(self):
+    def local_patch(self, name, contents):
         before = self.git("rev-parse", "HEAD")
-        after = self.commit("branded\n")
-        patch_file = self.root / "patches" / "herdr-build-label.patch"
-        patch_file.parent.mkdir()
+        after = self.commit(contents)
+        patch_file = self.root / "patches" / name
+        patch_file.parent.mkdir(exist_ok=True)
         patch_file.write_bytes(build.git(self.repo, "diff", "--binary", before, after))
-        self.plan["display_patch_sha256"] = hashlib.sha256(patch_file.read_bytes()).hexdigest()
+        self.plan["local_patches"].append({"file": name, "sha256": build.digest(patch_file)})
         return patch_file
 
-    def test_locked_display_patch_replays_after_upstream_patches(self):
-        self.display_patch()
+    def test_local_patches_replay_in_order_after_upstream_patches(self):
+        self.local_patch("herdr-build-label.patch", "branded\n")
+        self.local_patch("herdr-command-copy.patch", "copy\n")
         dest = self.root / "prepared"
         with patch.object(build, "ROOT", self.root):
             tree = build.prepare(self.plan, dest, self.repo.as_uri())
-        self.assertEqual((dest / "fixture").read_text(), "branded\n")
+        self.assertEqual((dest / "fixture").read_text(), "copy\n")
         self.assertEqual(tree, self.git("rev-parse", "HEAD^{tree}"))
 
-    def test_tampered_display_patch_does_not_publish(self):
-        patch_file = self.display_patch()
+    def test_tampered_local_patch_does_not_publish(self):
+        self.local_patch("herdr-build-label.patch", "branded\n")
+        patch_file = self.local_patch("herdr-command-copy.patch", "copy\n")
         patch_file.write_bytes(patch_file.read_bytes() + b"\n")
         dest = self.root / "prepared"
         with patch.object(build, "ROOT", self.root), self.assertRaises(build.BuildError):
             build.prepare(self.plan, dest, self.repo.as_uri())
         self.assertFalse(dest.exists())
+
+    def test_local_conflict_does_not_publish_partial_source(self):
+        self.local_patch("herdr-build-label.patch", "branded\n")
+        self.local_patch("herdr-command-copy.patch", "copy\n")
+        self.plan["local_patches"].reverse()
+        dest = self.root / "prepared"
+        with patch.object(build, "ROOT", self.root), self.assertRaises(build.BuildError):
+            build.prepare(self.plan, dest, self.repo.as_uri())
+        self.assertFalse(dest.exists())
+
+    def test_symlink_cannot_supply_local_patch(self):
+        patch_file = self.local_patch("herdr-build-label.patch", "branded\n")
+        outside = self.root / "outside.patch"
+        patch_file.rename(outside)
+        patch_file.symlink_to(outside)
+        dest = self.root / "prepared"
+        with patch.object(build, "ROOT", self.root), self.assertRaises(build.BuildError):
+            build.prepare(self.plan, dest, self.repo.as_uri())
+        self.assertFalse(dest.exists())
+
+    def test_local_patches_cannot_escape_patch_directory(self):
+        recipe = self.root / "bad.lock"
+        self.plan["local_patches"] = [{"file": "../herdr-copy.patch", "sha256": "a" * 64}]
+        recipe.write_text(json.dumps(self.plan))
+        with self.assertRaises(build.BuildError):
+            build.load_plan(recipe)
+
+    def test_local_patch_filenames_must_be_unique(self):
+        recipe = self.root / "bad.lock"
+        delta = {"file": "herdr-copy.patch", "sha256": "a" * 64}
+        self.plan["local_patches"] = [delta, delta]
+        recipe.write_text(json.dumps(self.plan))
+        with self.assertRaises(build.BuildError):
+            build.load_plan(recipe)
 
     def test_publisher_must_be_one_label_component(self):
         recipe = self.root / "bad.lock"

@@ -58,7 +58,7 @@ jobs:
           version: ${{ needs.plan.outputs.zig }}
       - uses: cgraf78/actions/.github/actions/musl-build-prereqs@e9c539904ca43843e65f36b8b8d729db21007cd5
         if: runner.os == 'Linux'
-      - name: Test native link behavior
+      - name: Test native links and command copy
         working-directory: .source
         run: |
           set -euo pipefail
@@ -67,10 +67,15 @@ jobs:
           for name in native_hyperlinks_reserve_only_enabled_plugin_matches_per_client \
             wrapped_plain_text_links_update_every_native_segment \
             native_text_links_follow_terminal_wraps_and_keep_explicit_targets \
-            styled_client_composition_preserves_pane_hyperlinks; do
+            styled_client_composition_preserves_pane_hyperlinks \
+            command_blocks_single_binding_targets_the_current_pane \
+            generated_protocol_schema_artifact_is_current; do
             grep -Rq "fn $name(" src
             cargo test --locked --release --target "$TARGET" --bin herdr "$name"
           done
+          cargo test --locked --release --target "$TARGET" --bin herdr command_blocks
+          test -f crates/ghostty-vt/src/command_blocks.rs
+          cargo test --locked --release --target "$TARGET" -p ghostty-vt command_blocks
       - name: Build and smoke-test the packaged executable
         run: |
           set -euo pipefail
