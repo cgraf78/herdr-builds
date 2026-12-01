@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import build  # noqa: E402
@@ -31,6 +32,9 @@ class BuildTests(unittest.TestCase):
         self.plan = build.load_plan(Path(__file__).resolve().parents[1] / "build.lock")
         self.plan["upstream"]["commit"] = base
         self.plan["patches"] = [{"commit": first, "pr": 5457}, {"commit": second, "pr": 5457}]
+        self.plan.pop("display_patch_sha256", None)
+        self.plan["publisher"] = "cgraf78"
+        self.plan["release"] = "v0.9.5-pr5457.2"
 
     def git(self, *args):
         # This scratch fixture deliberately contains no compilable Cargo project.
@@ -60,6 +64,37 @@ class BuildTests(unittest.TestCase):
         with self.assertRaises(build.BuildError):
             build.prepare(self.plan, self.repo, self.repo.as_uri())
         self.assertEqual((self.repo / "fixture").read_text(), "three\n")
+
+    def display_patch(self):
+        before = self.git("rev-parse", "HEAD")
+        after = self.commit("branded\n")
+        patch_file = self.root / "patches" / "herdr-build-label.patch"
+        patch_file.parent.mkdir()
+        patch_file.write_bytes(build.git(self.repo, "diff", "--binary", before, after))
+        self.plan["display_patch_sha256"] = hashlib.sha256(patch_file.read_bytes()).hexdigest()
+        return patch_file
+
+    def test_locked_display_patch_replays_after_upstream_patches(self):
+        self.display_patch()
+        dest = self.root / "prepared"
+        with patch.object(build, "ROOT", self.root):
+            tree = build.prepare(self.plan, dest, self.repo.as_uri())
+        self.assertEqual((dest / "fixture").read_text(), "branded\n")
+        self.assertEqual(tree, self.git("rev-parse", "HEAD^{tree}"))
+
+    def test_tampered_display_patch_does_not_publish(self):
+        patch_file = self.display_patch()
+        patch_file.write_bytes(patch_file.read_bytes() + b"\n")
+        dest = self.root / "prepared"
+        with patch.object(build, "ROOT", self.root), self.assertRaises(build.BuildError):
+            build.prepare(self.plan, dest, self.repo.as_uri())
+        self.assertFalse(dest.exists())
+
+    def test_publisher_must_be_one_label_component(self):
+        recipe = self.root / "bad.lock"
+        recipe.write_text(json.dumps({**self.plan, "publisher": "bad.owner"}))
+        with self.assertRaises(build.BuildError):
+            build.load_plan(recipe)
 
     def test_reject_unpinned_patch(self):
         path = self.root / "bad.lock"
@@ -100,6 +135,8 @@ class BuildTests(unittest.TestCase):
         proof = json.loads((dist / "snapshot.lock").read_text())
         self.assertEqual(len(proof["assets"]), 4)
         self.assertEqual(proof["upstream"], self.plan["upstream"])
+        self.assertEqual(proof["version"], "0.9.5")
+        self.assertEqual(proof["reported_version"], "0.9.5+cgraf78.pr5457.2")
         self.assertEqual(len((dist / "SHA256SUMS").read_text().splitlines()), 4)
 
     def test_tampered_asset_does_not_generate_manifest(self):

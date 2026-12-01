@@ -21,7 +21,9 @@ TARGETS = {
     "macos-aarch64": ("aarch64-apple-darwin", "macos-15"),
 }
 SHA = re.compile(r"[a-f0-9]{40}")
+SHA256 = re.compile(r"[a-f0-9]{64}")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+PUBLISHER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
 
 
 class BuildError(Exception):
@@ -36,6 +38,10 @@ def load_plan(path: Path) -> dict:
     for key in ("version", "rust", "zig"):
         if not VERSION.fullmatch(plan[key]):
             raise BuildError(f"invalid {key} pin")
+    if not PUBLISHER.fullmatch(plan["publisher"]):
+        raise BuildError("publisher must be one GitHub-owner label component")
+    if "display_patch_sha256" in plan and not SHA256.fullmatch(plan["display_patch_sha256"]):
+        raise BuildError("display patch must be pinned by its full SHA-256")
     version = plan["version"]
     if plan["upstream"]["tag"] != f"v{version}" or not re.fullmatch(
         rf"v{re.escape(version)}-[a-z0-9]+(?:[.-][a-z0-9]+)*", plan["release"]
@@ -48,6 +54,14 @@ def load_plan(path: Path) -> dict:
         if "pr" in patch and (type(patch["pr"]) is not int or patch["pr"] < 1):
             raise BuildError("upstream PR metadata must be a positive integer")
     return plan
+
+
+def version_stamp(plan: dict) -> dict[str, str]:
+    """Derive the display metadata without changing the upstream Cargo version."""
+    version = plan["version"]
+    revision = plan["release"].removeprefix(f"v{version}-")
+    label = f"{plan['publisher']}.{revision}"
+    return {"build_label": label, "reported_version": f"{version}+{label}"}
 
 
 def git(cwd: Path, *args: str, stdin: bytes | None = None) -> bytes:
@@ -70,12 +84,17 @@ def require_tag(repo: Path, remote: str, ref: str, expected: str) -> None:
 
 
 def prepare(plan: dict, dest: Path, remote: str = UPSTREAM, base: str | None = None) -> str:
-    """Replay only non-merge patch deltas into a disposable checkout."""
+    """Replay reviewed upstream deltas and our optional display-only patch."""
     host_base = base or plan["upstream"]["commit"]
     if not SHA.fullmatch(host_base):
         raise BuildError("candidate base must be a full Git commit ID")
     if dest.exists() or dest.is_symlink():
         raise BuildError(f"source destination already exists: {dest}")
+    display_delta = None
+    if "display_patch_sha256" in plan:
+        display_delta = (ROOT / "patches/herdr-build-label.patch").read_bytes()
+        if hashlib.sha256(display_delta).hexdigest() != plan["display_patch_sha256"]:
+            raise BuildError("local display patch does not match the locked SHA-256")
     patches = [patch["commit"] for patch in plan["patches"]]
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="herdr-source-", dir=dest.parent) as temporary:
@@ -98,6 +117,8 @@ def prepare(plan: dict, dest: Path, remote: str = UPSTREAM, base: str | None = N
                 raise BuildError(
                     f"patch {patch} cannot be replayed on {host_base}: {error}"
                 ) from error
+        if display_delta is not None:
+            git(src, "apply", "--index", "--whitespace=nowarn", "-", stdin=display_delta)
         if base is None:
             cargo = tomllib.loads((src / "Cargo.toml").read_text(encoding="utf-8"))
             if cargo["package"]["version"] != plan["version"]:
@@ -156,7 +177,10 @@ def manifest(plan: dict, dist: Path) -> None:
         )
     if len(trees) != 1:
         raise BuildError("platform builds used different patched source trees")
-    write_json(dist / "snapshot.lock", {**plan, "tree": trees.pop(), "assets": assets})
+    write_json(
+        dist / "snapshot.lock",
+        {**plan, **version_stamp(plan), "tree": trees.pop(), "assets": assets},
+    )
     (dist / "SHA256SUMS").write_text(
         "".join(f"{row['sha256']}  {row['name']}\n" for row in assets), encoding="utf-8"
     )
@@ -208,7 +232,7 @@ def main() -> int:
                 {"platform": name, "target": target, "runner": runner}
                 for name, (target, runner) in TARGETS.items()
             ]
-            print(json.dumps({**plan, "matrix": {"include": matrix}}))
+            print(json.dumps({**plan, **version_stamp(plan), "matrix": {"include": matrix}}))
         elif args.command == "check-tag":
             head = git(ROOT, "rev-parse", "HEAD").decode().strip()
             require_tag(ROOT, "origin", f"refs/tags/{plan['release']}", head)

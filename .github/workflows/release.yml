@@ -23,8 +23,9 @@ jobs:
       - name: Require the locked tag on main
         run: |
           set -euo pipefail
-          expected=$(python3 scripts/build.py plan | jq -er .release)
-          test "$GITHUB_REF_NAME" = "$expected"
+          plan=$(python3 scripts/build.py plan)
+          test "$GITHUB_REF_NAME" = "$(jq -er .release <<< "$plan")"
+          test "$GITHUB_REPOSITORY_OWNER" = "$(jq -er .publisher <<< "$plan")"
           git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main
           python3 scripts/build.py check-tag
 

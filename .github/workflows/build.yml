@@ -13,7 +13,8 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       rust: ${{ steps.plan.outputs.rust }}
       zig: ${{ steps.plan.outputs.zig }}
-      version: ${{ steps.plan.outputs.version }}
+      build_label: ${{ steps.plan.outputs.build_label }}
+      reported_version: ${{ steps.plan.outputs.reported_version }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -25,7 +26,8 @@ jobs:
         run: |
           set -euo pipefail
           plan=$(python3 scripts/build.py plan)
-          jq -r '"matrix=\(.matrix | tojson)", "rust=\(.rust)", "zig=\(.zig)", "version=\(.version)"' \
+          jq -r '"matrix=\(.matrix | tojson)", "rust=\(.rust)", "zig=\(.zig)",
+                 "build_label=\(.build_label)", "reported_version=\(.reported_version)"' \
             <<< "$plan" >> "$GITHUB_OUTPUT"
 
   package:
@@ -39,7 +41,8 @@ jobs:
     env:
       PLATFORM: ${{ matrix.platform }}
       TARGET: ${{ matrix.target }}
-      EXPECTED_VERSION: ${{ needs.plan.outputs.version }}
+      HERDR_BUILD_LABEL: ${{ needs.plan.outputs.build_label }}
+      EXPECTED_VERSION: ${{ needs.plan.outputs.reported_version }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
