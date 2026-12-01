@@ -8,7 +8,9 @@ why the patch is needed and when it can be removed.
 
 The first build carries only the two non-merge commits from
 [herdrdev/herdr#5457](https://github.com/herdrdev/herdr/pull/5457) over upstream
-`v0.9.5` to test native link handoff. It does not include any personal changes.
+`v0.9.5` for native link handoff. Revision 2 also enables an optional
+CLI-only build label. Neither change adds personal keybindings or alters
+the Herdr protocol version.
 
 ## Check a change
 
@@ -77,9 +79,17 @@ confirmed incomplete unpublished draft when rebuilding it from the same commit.
 
 The release contains the four stock-format binaries, `SHA256SUMS`, upstream
 and vendored terminal notices, and `snapshot.lock`. The manifest records the
-recipe, resulting Git tree, targets, embedded version, and binary checksums.
-The release tag distinguishes it from official Herdr without patching the
-version string.
+recipe, resulting Git tree, targets, upstream version, reported CLI version,
+and binary checksums.
+
+The CLI label is derived from the locked publisher and release revision.
+For example, `herdr --version` prints `herdr 0.9.5+cgraf78.pr5457.2`, while
+Herdr's structured version remains `0.9.5`. Updates and protocol behavior
+are unchanged.
+The generic label hook lives in `patches/herdr-build-label.patch`. Its exact
+SHA-256 is locked separately from the upstream PR pins. Once the selected
+upstream source supplies the same hook, remove the local patch and its
+digest. The native package smoke test verifies both sides of this contract.
 
 Publishing does not install anything. Before selecting a snapshot for Dotfiles,
 test the packaged client and server over the real WezTerm → `ds` → Eternal

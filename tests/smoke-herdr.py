@@ -135,10 +135,15 @@ def smoke(binary: Path, expected: str, root: Path) -> None:
     def api(*args: str):
         return json.loads(run(*args).stdout)["result"]
 
-    version = run("--version", scoped=False).stdout.decode().strip()
-    if version != f"herdr {expected}":
-        raise RuntimeError(f"expected herdr {expected}, got {version!r}")
+    base_version = expected.partition("+")[0]
+    for flag in ("--version", "-V"):
+        version = run(flag, scoped=False).stdout.decode().strip()
+        if version != f"herdr {expected}":
+            raise RuntimeError(f"{flag}: expected herdr {expected}, got {version!r}")
     run("config", "check")
+    client = json.loads(run("status", "client", "--json").stdout)
+    if client["version"] != base_version or client["channel"] != "stable":
+        raise RuntimeError("display label changed the machine-readable client version or channel")
     log = root / "server.log"
     with log.open("wb") as output:
         server = subprocess.Popen(
@@ -165,6 +170,8 @@ def smoke(binary: Path, expected: str, root: Path) -> None:
                 return None
 
             endpoint = wait("private named Herdr server", ready)
+            if endpoint["version"] != base_version:
+                raise RuntimeError("display label changed the running server version")
             socket = Path(endpoint["socket"])
             if root not in socket.parents or not socket.is_socket():
                 raise RuntimeError(f"server did not use the private socket root: {socket}")

@@ -1,0 +1,88 @@
+diff --git a/src/build_info.rs b/src/build_info.rs
+index 1fdedfb..1c7f5ac 100644
+--- a/src/build_info.rs
++++ b/src/build_info.rs
+@@ -20,6 +20,31 @@ pub fn version() -> String {
+     }
+ }
+ 
++/// The top-level CLI version, optionally identifying a downstream package.
++///
++/// `HERDR_BUILD_LABEL` is a compile-time SemVer build-metadata label. Leave
++/// protocol, update, and compatibility callers on `version()`.
++pub fn display_version() -> String {
++    append_build_label(version(), option_env!("HERDR_BUILD_LABEL"))
++}
++
++fn append_build_label(mut version: String, label: Option<&str>) -> String {
++    let Some(label) = label.filter(|label| {
++        label.split('.').all(|part| {
++            !part.is_empty()
++                && part
++                    .bytes()
++                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
++        })
++    }) else {
++        return version;
++    };
++
++    version.push(if version.contains('+') { '.' } else { '+' });
++    version.push_str(label);
++    version
++}
++
+ pub fn is_preview() -> bool {
+     channel() == "preview"
+ }
+@@ -41,4 +66,38 @@ mod tests {
+     fn stable_version_defaults_to_cargo_version() {
+         assert!(!super::version().is_empty());
+     }
++
++    #[test]
++    fn display_version_can_identify_a_downstream_build() {
++        assert_eq!(
++            super::append_build_label("0.9.5".into(), Some("example.pr42.02")),
++            "0.9.5+example.pr42.02"
++        );
++    }
++
++    #[test]
++    fn display_version_keeps_existing_build_metadata() {
++        assert_eq!(
++            super::append_build_label("0.9.5-preview.1+existing".into(), Some("example-build")),
++            "0.9.5-preview.1+existing.example-build"
++        );
++    }
++
++    #[test]
++    fn display_version_without_a_label_keeps_the_version() {
++        for label in [None, Some("")] {
++            assert_eq!(super::append_build_label("0.9.5".into(), label), "0.9.5");
++        }
++    }
++
++    #[test]
++    fn display_version_ignores_invalid_labels() {
++        for label in [" ", " two", "a..b", ".a", "a.", "a+b", "a_b", "é", "a\nb"] {
++            assert_eq!(
++                super::append_build_label("0.9.5".into(), Some(label)),
++                "0.9.5",
++                "invalid build label: {label:?}"
++            );
++        }
++    }
+ }
+diff --git a/src/main.rs b/src/main.rs
+index f97e7e2..cd67921 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -724,7 +724,7 @@ fn main() -> io::Result<()> {
+ 
+     if args.iter().any(|a| a == "--version" || a == "-V") {
+         platform::begin_cli_output();
+-        println!("herdr {}", crate::build_info::version());
++        println!("herdr {}", crate::build_info::display_version());
+         return Ok(());
+     }
+ 
