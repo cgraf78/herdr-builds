@@ -1,6 +1,8 @@
 """Exercise replay and release verification using real temporary Git objects."""
 
+import contextlib
 import hashlib
+import io
 import json
 import subprocess
 import sys
@@ -59,6 +61,37 @@ class BuildTests(unittest.TestCase):
         with self.assertRaises(build.BuildError):
             build.prepare(self.plan, dest, self.repo.as_uri())
         self.assertFalse(dest.exists())
+
+    def test_candidate_conflict_is_distinct_from_fetch_failure(self):
+        dest = self.root / "prepared"
+        candidate = self.commit("unrelated change\n")
+        with self.assertRaises(build.ReplayConflict):
+            build.prepare(self.plan, dest, self.repo.as_uri(), base=candidate)
+        self.assertFalse(dest.exists())
+        with self.assertRaises(build.GitFailure) as failure:
+            build.prepare(self.plan, dest, self.repo.as_uri(), base="f" * 40)
+        self.assertNotIsInstance(failure.exception, build.ReplayConflict)
+        self.assertFalse(dest.exists())
+
+    def test_prepare_cli_reserves_drift_status_for_candidate_conflicts(self):
+        cases = [
+            ([], build.ReplayConflict("conflict"), 1),
+            (["--candidate-base", "a" * 40], build.ReplayConflict("conflict"), 3),
+            (["--candidate-base", "a" * 40], build.GitFailure("fetch failed", 1), 1),
+        ]
+        for options, error, expected in cases:
+            with (
+                self.subTest(options=options, error=error),
+                patch.object(sys, "argv", ["build.py", "prepare", "source", *options]),
+                patch.object(build, "prepare", side_effect=error),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertEqual(build.main(), expected)
+
+    def test_malformed_delta_is_not_a_replay_conflict(self):
+        with self.assertRaises(build.GitFailure) as failure:
+            build.apply_delta(self.repo, b"not a git patch\n", "invalid fixture")
+        self.assertEqual(failure.exception.status, 128)
 
     def test_existing_destination_is_not_touched(self):
         with self.assertRaises(build.BuildError):

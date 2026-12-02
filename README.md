@@ -36,9 +36,13 @@ runs Herdr's link and command-copy regressions and tests the packaged executable
 Linux and macOS, both x86-64 and arm64, using disposable named PTY sessions.
 
 The scheduled **Upstream health** workflow checks the pinned recipe and tries a
-separate replay on upstream HEAD. A failed candidate replay calls for review. It
-does not invalidate an existing release. The schedule never changes patches,
-publishes a release, or moves the fleet pin.
+separate replay on development HEAD. A patch conflict is reported as a warning
+and in the run summary, with the conflicting patch in the log. It calls for
+review before adopting that commit, but does not invalidate an existing release.
+Fetch, recipe validation, and pinned replay failures still fail the workflow.
+To require a clean development replay, dispatch **Upstream health** with
+`require_head_replay` enabled. The schedule never changes patches, publishes
+a release, or moves the fleet pin.
 
 ## Publish and choose a build
 

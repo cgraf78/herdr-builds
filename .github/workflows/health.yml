@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '27 5 * * *'
   workflow_dispatch:
+    inputs:
+      require_head_replay:
+        description: Fail if patches do not replay on development HEAD
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -42,6 +47,8 @@ jobs:
             done
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Try patches on current upstream HEAD without publishing
+        env:
+          REQUIRE_HEAD_REPLAY: ${{ inputs.require_head_replay }}
         run: |-
           set -euo pipefail
           base=$(git ls-remote --exit-code https://github.com/herdrdev/herdr.git HEAD | cut -f1)
@@ -49,7 +56,15 @@ jobs:
           if python3 scripts/build.py prepare .candidate --candidate-base "$base"; then
             echo 'Patches replay cleanly. The fleet selection was not changed.' >> "$GITHUB_STEP_SUMMARY"
           else
-            echo 'Review whether upstream already includes the fix or the patch needs updating.' \
-              >> "$GITHUB_STEP_SUMMARY"
-            exit 1
+            rc=$?
+            # build.py reserves 3 for a patch that cannot replay on a candidate.
+            if [[ $rc != 3 ]]; then
+              echo 'Candidate check failed before a patch conflict could be established.' >> "$GITHUB_STEP_SUMMARY"
+              exit "$rc"
+            fi
+            echo 'Development HEAD has patch drift. Review and rebase before adopting it.' >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning title=Herdr upstream patch drift::Patches need review on development HEAD $base."
+            if [[ ${REQUIRE_HEAD_REPLAY:-false} == true ]]; then
+              exit "$rc"
+            fi
           fi

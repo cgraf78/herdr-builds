@@ -25,10 +25,23 @@ SHA256 = re.compile(r"[a-f0-9]{64}")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 PUBLISHER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
 LOCAL_PATCH = re.compile(r"herdr-[a-z0-9]+(?:-[a-z0-9]+)*\.patch")
+CANDIDATE_DRIFT = 3
 
 
 class BuildError(Exception):
     """Expected failure in source or artifact validation."""
+
+
+class GitFailure(BuildError):
+    """A Git command failed with an observable exit status."""
+
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class ReplayConflict(BuildError):
+    """A reviewed delta did not apply to the checked-out tree."""
 
 
 def load_plan(path: Path) -> dict:
@@ -88,7 +101,7 @@ def git(cwd: Path, *args: str, stdin: bytes | None = None) -> bytes:
     result = subprocess.run(command, input=stdin, capture_output=True, check=False, timeout=300)
     if result.returncode:
         details = result.stderr.decode(errors="replace").strip()
-        raise BuildError(f"git {args[0]} failed: {details}")
+        raise GitFailure(f"git {args[0]} failed: {details}", result.returncode)
     return result.stdout
 
 
@@ -99,6 +112,18 @@ def require_tag(repo: Path, remote: str, ref: str, expected: str) -> None:
     refs = {name: oid for oid, name in (row.split("\t", 1) for row in rows)}
     if refs.get(peeled, refs.get(ref)) != expected:
         raise BuildError(f"remote {ref} is not at the verified recipe commit {expected}")
+
+
+def apply_delta(src: Path, delta: bytes, label: str) -> None:
+    """Separate non-applicability from fatal Git or publication errors."""
+    args = ("--index", "--whitespace=nowarn", "-")
+    try:
+        git(src, "apply", "--check", *args, stdin=delta)
+    except GitFailure as error:
+        if error.status == 1:
+            raise ReplayConflict(f"{label} cannot be replayed: {error}") from error
+        raise
+    git(src, "apply", *args, stdin=delta)
 
 
 def prepare(plan: dict, dest: Path, remote: str = UPSTREAM, base: str | None = None) -> str:
@@ -134,17 +159,9 @@ def prepare(plan: dict, dest: Path, remote: str = UPSTREAM, base: str | None = N
             delta = git(
                 src, "diff", "--binary", "--no-ext-diff", "--no-textconv", parents[0], patch
             )
-            try:
-                git(src, "apply", "--index", "--whitespace=nowarn", "-", stdin=delta)
-            except BuildError as error:
-                raise BuildError(
-                    f"patch {patch} cannot be replayed on {host_base}: {error}"
-                ) from error
+            apply_delta(src, delta, f"patch {patch} on {host_base}")
         for name, delta in local_deltas:
-            try:
-                git(src, "apply", "--index", "--whitespace=nowarn", "-", stdin=delta)
-            except BuildError as error:
-                raise BuildError(f"local patch {name} cannot be replayed: {error}") from error
+            apply_delta(src, delta, f"local patch {name} on {host_base}")
         if base is None:
             cargo = tomllib.loads((src / "Cargo.toml").read_text(encoding="utf-8"))
             if cargo["package"]["version"] != plan["version"]:
@@ -271,6 +288,9 @@ def main() -> int:
         else:
             release = json.loads(args.release.read_text(encoding="utf-8"))
             verify_upload(plan, args.dist, release)
+    except ReplayConflict as error:
+        print(f"herdr-builds: {error}", file=sys.stderr)
+        return CANDIDATE_DRIFT if args.command == "prepare" and args.candidate_base else 1
     except (
         BuildError,
         OSError,
