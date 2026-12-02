@@ -37,7 +37,8 @@ Linux and macOS, both x86-64 and arm64, using disposable named PTY sessions.
 
 The scheduled **Upstream health** workflow checks the pinned recipe and tries a
 separate replay on development HEAD. A patch conflict is reported as a warning
-and in the run summary, with the conflicting patch in the log. It calls for
+and in the run summary, with the conflicting patch in the log. The warning
+is also published using the generic `ci-advisory-v1` dashboard artifact. It calls for
 review before adopting that commit, but does not invalidate an existing release.
 Fetch, recipe validation, and pinned replay failures still fail the workflow.
 To require a clean development replay, dispatch **Upstream health** with

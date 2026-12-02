@@ -52,6 +52,7 @@ jobs:
         run: |-
           set -euo pipefail
           base=$(git ls-remote --exit-code https://github.com/herdrdev/herdr.git HEAD | cut -f1)
+          : > "$RUNNER_TEMP/advisories.txt"
           printf '## Candidate upstream commit %s\n' "$base" >> "$GITHUB_STEP_SUMMARY"
           if python3 scripts/build.py prepare .candidate --candidate-base "$base"; then
             echo 'Patches replay cleanly. The fleet selection was not changed.' >> "$GITHUB_STEP_SUMMARY"
@@ -63,8 +64,18 @@ jobs:
               exit "$rc"
             fi
             echo 'Development HEAD has patch drift. Review and rebase before adopting it.' >> "$GITHUB_STEP_SUMMARY"
-            echo "::warning title=Herdr upstream patch drift::Patches need review on development HEAD $base."
+            message="Upstream patch drift on development HEAD $base. Review before adopting it."
+            printf '%s\n' "$message" > "$RUNNER_TEMP/advisories.txt"
+            echo "::warning title=Herdr upstream patch drift::$message"
             if [[ ${REQUIRE_HEAD_REPLAY:-false} == true ]]; then
               exit "$rc"
             fi
           fi
+      - name: Publish scheduled CI advisory state
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: ci-advisory-v1
+          path: ${{ runner.temp }}/advisories.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
