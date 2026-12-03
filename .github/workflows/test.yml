@@ -17,13 +17,60 @@ jobs:
   build:
     uses: ./.github/workflows/build.yml
 
+  development:
+    name: Development command-copy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Replay on the reviewed development commit
+        id: plan
+        run: |
+          set -euo pipefail
+          # Keep PR checks deterministic. Upstream health separately replays
+          # against moving HEAD and reports any new drift.
+          base=$(jq -er '.verified_on | strings | select(test("^[a-f0-9]{40}$"))' development.lock)
+          python3 scripts/build.py prepare .candidate --candidate-base "$base"
+          plan=$(python3 scripts/build.py plan)
+          jq -r '"rust=\(.rust)", "zig=\(.zig)"' <<< "$plan" >> "$GITHUB_OUTPUT"
+      - uses: cgraf78/actions/.github/actions/rust-toolchain@e9c539904ca43843e65f36b8b8d729db21007cd5
+        with:
+          toolchain: ${{ steps.plan.outputs.rust }}
+      - uses: vercel-labs/setup-zig@83c1594f26b86da8a9a8ddd9b5ee5f3af0f96943 # v1.0.2
+        with:
+          version: ${{ steps.plan.outputs.zig }}
+      - name: Test command blocks, API schema, and clipboard in a private PTY
+        working-directory: .candidate
+        run: |
+          set -euo pipefail
+          # Cargo succeeds for a filter matching zero tests. Require the
+          # checked-in behavioral tests as well as successful test binaries.
+          grep -Rq 'fn command_blocks_single_binding_targets_the_current_pane(' src
+          cargo test --locked --bin herdr command_blocks
+          grep -Rq 'fn generated_protocol_schema_artifact_is_current(' src
+          cargo test --locked --bin herdr generated_protocol_schema_artifact_is_current
+          grep -Rq 'fn advertised_client_shell_method_shapes_stay_at_the_v1_contract(' src
+          cargo test --locked --bin herdr advertised_client_shell_method
+          test -f crates/ghostty-vt/src/command_blocks.rs
+          cargo test --locked -p ghostty-vt command_blocks
+          cargo build --locked --bin herdr
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          python3 ../tests/smoke-herdr.py "$PWD/target/debug/herdr" "$version"
+
   required:
     name: Required
     if: always()
-    needs: build
+    needs: [build, development]
     runs-on: ubuntu-24.04
     env:
       BUILD_RESULT: ${{ needs.build.result }}
+      DEVELOPMENT_RESULT: ${{ needs.development.result }}
     steps:
-      - name: Require all packaged targets
-        run: test "$BUILD_RESULT" = success
+      - name: Require the packaged targets and development check
+        run: |-
+          set -euo pipefail
+          printf 'Packaged targets: %s\nDevelopment command-copy: %s\n' "$BUILD_RESULT" "$DEVELOPMENT_RESULT"
+          test "$BUILD_RESULT" = success
+          test "$DEVELOPMENT_RESULT" = success

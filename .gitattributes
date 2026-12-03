@@ -1,2 +1,2 @@
 # A blank context line in a Git patch is one literal space.
-patches/*.patch whitespace=-blank-at-eol,-blank-at-eof
+patches/**/*.patch whitespace=-blank-at-eol,-blank-at-eof
