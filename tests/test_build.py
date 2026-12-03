@@ -62,13 +62,19 @@ class BuildTests(unittest.TestCase):
             build.prepare(self.plan, dest, self.repo.as_uri())
         self.assertFalse(dest.exists())
 
+    def test_empty_candidate_base_does_not_replay_as_release(self):
+        dest = self.root / "prepared"
+        with self.assertRaisesRegex(build.BuildError, "candidate base must be a full Git commit"):
+            build.prepare(self.plan, dest, self.repo.as_uri(), base="")
+        self.assertFalse(dest.exists())
+
     def test_candidate_conflict_is_distinct_from_fetch_failure(self):
         dest = self.root / "prepared"
         candidate = self.commit("unrelated change\n")
-        with self.assertRaises(build.ReplayConflict):
+        with patch.object(build, "ROOT", self.root), self.assertRaises(build.ReplayConflict):
             build.prepare(self.plan, dest, self.repo.as_uri(), base=candidate)
         self.assertFalse(dest.exists())
-        with self.assertRaises(build.GitFailure) as failure:
+        with patch.object(build, "ROOT", self.root), self.assertRaises(build.GitFailure) as failure:
             build.prepare(self.plan, dest, self.repo.as_uri(), base="f" * 40)
         self.assertNotIsInstance(failure.exception, build.ReplayConflict)
         self.assertFalse(dest.exists())
@@ -115,6 +121,102 @@ class BuildTests(unittest.TestCase):
             tree = build.prepare(self.plan, dest, self.repo.as_uri())
         self.assertEqual((dest / "fixture").read_text(), "copy\n")
         self.assertEqual(tree, self.git("rev-parse", "HEAD^{tree}"))
+
+    def development_fixture(self):
+        """One common change and one hunk made obsolete on development HEAD."""
+        self.plan["upstream"]["commit"] = self.plan["patches"][-1]["commit"]
+        self.plan["patches"] = []
+        (self.repo / "shared").write_text("shared feature\n")
+        stable = self.local_patch("herdr-copy.patch", "release copy\n")
+        self.git("checkout", "--detach", self.plan["upstream"]["commit"])
+        candidate = self.commit("new upstream context\n")
+        after = self.commit("development copy\n")
+        override = self.root / "patches/development" / stable.name
+        override.parent.mkdir()
+        override.write_bytes(build.git(self.repo, "diff", "--binary", candidate, after))
+        recipe = {
+            "schema": 1,
+            "verified_on": candidate,
+            "overrides": [
+                {
+                    "file": stable.name,
+                    "sha256": build.digest(override),
+                    "release_sha256": build.digest(stable),
+                    "replaces": ["fixture"],
+                }
+            ],
+        }
+        return candidate, override, recipe
+
+    def test_development_override_retains_shared_hunks_and_release_tree(self):
+        candidate, _, recipe = self.development_fixture()
+        (self.root / "development.lock").write_text(json.dumps(recipe))
+        with patch.object(build, "ROOT", self.root):
+            build.prepare(self.plan, self.root / "pinned", self.repo.as_uri())
+            build.prepare(self.plan, self.root / "candidate", self.repo.as_uri(), base=candidate)
+        self.assertEqual((self.root / "pinned/fixture").read_text(), "release copy\n")
+        self.assertEqual((self.root / "candidate/fixture").read_text(), "development copy\n")
+        self.assertEqual((self.root / "candidate/shared").read_text(), "shared feature\n")
+
+    def test_release_never_reads_development_metadata(self):
+        self.development_fixture()
+        (self.root / "development.lock").write_text("invalid")
+        dest = self.root / "prepared"
+        with patch.object(build, "ROOT", self.root):
+            build.prepare(self.plan, dest, self.repo.as_uri())
+        self.assertEqual((dest / "fixture").read_text(), "release copy\n")
+
+    def test_development_override_cannot_replace_unrelated_paths(self):
+        candidate, _, recipe = self.development_fixture()
+        recipe["overrides"][0]["replaces"] = ["shared"]
+        (self.root / "development.lock").write_text(json.dumps(recipe))
+        dest = self.root / "prepared"
+        with (
+            patch.object(build, "ROOT", self.root),
+            self.assertRaisesRegex(build.BuildError, "outside its replacement paths"),
+        ):
+            build.prepare(self.plan, dest, self.repo.as_uri(), base=candidate)
+        self.assertFalse(dest.exists())
+
+    def test_development_override_rejects_changed_patch(self):
+        candidate, override, recipe = self.development_fixture()
+        override.write_bytes(override.read_bytes() + b"\n")
+        (self.root / "development.lock").write_text(json.dumps(recipe))
+        with (
+            patch.object(build, "ROOT", self.root),
+            self.assertRaisesRegex(build.BuildError, "does not match the locked SHA-256"),
+        ):
+            build.prepare(self.plan, self.root / "prepared", self.repo.as_uri(), base=candidate)
+
+    def test_development_override_rename_cannot_delete_an_unlisted_source(self):
+        _, override, recipe = self.development_fixture()
+        # Git's apply --numstat reports only the destination for a rename.
+        # The index reveals that this delta also deletes the source.
+        override.write_text(
+            "diff --git a/fixture b/shared\nsimilarity index 100%\n"
+            "rename from fixture\nrename to shared\n"
+        )
+        candidate = self.plan["upstream"]["commit"]
+        recipe["verified_on"] = candidate
+        recipe["overrides"][0].update(replaces=["shared"], sha256=build.digest(override))
+        (self.root / "development.lock").write_text(json.dumps(recipe))
+        dest = self.root / "prepared"
+        with (
+            patch.object(build, "ROOT", self.root),
+            self.assertRaisesRegex(build.BuildError, "outside its replacement paths"),
+        ):
+            build.prepare(self.plan, dest, self.repo.as_uri(), base=candidate)
+        self.assertFalse(dest.exists())
+
+    def test_development_override_rejects_changed_release_patch(self):
+        candidate, _, recipe = self.development_fixture()
+        recipe["overrides"][0]["release_sha256"] = "0" * 64
+        (self.root / "development.lock").write_text(json.dumps(recipe))
+        with (
+            patch.object(build, "ROOT", self.root),
+            self.assertRaisesRegex(build.BuildError, "release patch no longer matches"),
+        ):
+            build.prepare(self.plan, self.root / "prepared", self.repo.as_uri(), base=candidate)
 
     def test_tampered_local_patch_does_not_publish(self):
         self.local_patch("herdr-build-label.patch", "branded\n")

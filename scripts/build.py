@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,6 +26,7 @@ SHA256 = re.compile(r"[a-f0-9]{64}")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 PUBLISHER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
 LOCAL_PATCH = re.compile(r"herdr-[a-z0-9]+(?:-[a-z0-9]+)*\.patch")
+GIT_PATH = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*")
 CANDIDATE_DRIFT = 3
 
 
@@ -42,6 +44,14 @@ class GitFailure(BuildError):
 
 class ReplayConflict(BuildError):
     """A reviewed delta did not apply to the checked-out tree."""
+
+
+@dataclass(frozen=True)
+class DevelopmentOverride:
+    """Replacement hunks for a reviewed subset of an existing release patch."""
+
+    paths: tuple[str, ...]
+    delta: bytes
 
 
 def load_plan(path: Path) -> dict:
@@ -114,9 +124,9 @@ def require_tag(repo: Path, remote: str, ref: str, expected: str) -> None:
         raise BuildError(f"remote {ref} is not at the verified recipe commit {expected}")
 
 
-def apply_delta(src: Path, delta: bytes, label: str) -> None:
+def apply_delta(src: Path, delta: bytes, label: str, *, exclude: tuple[str, ...] = ()) -> None:
     """Separate non-applicability from fatal Git or publication errors."""
-    args = ("--index", "--whitespace=nowarn", "-")
+    args = ("--index", "--whitespace=nowarn", *(f"--exclude={path}" for path in exclude), "-")
     try:
         git(src, "apply", "--check", *args, stdin=delta)
     except GitFailure as error:
@@ -126,9 +136,79 @@ def apply_delta(src: Path, delta: bytes, label: str) -> None:
     git(src, "apply", *args, stdin=delta)
 
 
+def read_patch(path: Path, sha256: str) -> bytes:
+    """Read a regular patch and require every byte to match its recipe."""
+    if path.is_symlink() or not path.is_file():
+        raise BuildError(f"missing regular local patch: {path.name}")
+    delta = path.read_bytes()
+    if hashlib.sha256(delta).hexdigest() != sha256:
+        raise BuildError(f"local patch {path.name} does not match the locked SHA-256")
+    return delta
+
+
+def development_overrides(plan: dict) -> dict[str, DevelopmentOverride]:
+    """Read optional compatibility hunks that are never part of a release plan."""
+    path = ROOT / "development.lock"
+    if not path.exists() and not path.is_symlink():
+        return {}
+    if path.is_symlink() or not path.is_file():
+        raise BuildError("development.lock must be a regular file")
+    lock = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(lock, dict)
+        or lock.keys() != {"schema", "verified_on", "overrides"}
+        or lock["schema"] != 1
+        or not isinstance(lock["verified_on"], str)
+        or not SHA.fullmatch(lock["verified_on"])
+        or not isinstance(lock["overrides"], list)
+    ):
+        raise BuildError("invalid development.lock schema")
+    release_patches = {patch["file"]: patch["sha256"] for patch in plan.get("local_patches", [])}
+    overrides = {}
+    for entry in lock["overrides"]:
+        if (
+            not isinstance(entry, dict)
+            or entry.keys() != {"file", "sha256", "release_sha256", "replaces"}
+            or not isinstance(entry["file"], str)
+            or entry["file"] not in release_patches
+            or entry["file"] in overrides
+            or not isinstance(entry["sha256"], str)
+            or not SHA256.fullmatch(entry["sha256"])
+            or not isinstance(entry["replaces"], list)
+            or not entry["replaces"]
+        ):
+            raise BuildError("invalid development patch override")
+        name = entry["file"]
+        if entry["release_sha256"] != release_patches[name]:
+            raise BuildError(f"development override for {name}: release patch no longer matches")
+        paths = entry["replaces"]
+        if any(
+            not isinstance(value, str)
+            or not GIT_PATH.fullmatch(value)
+            or {".", ".."}.intersection(value.split("/"))
+            for value in paths
+        ) or len(paths) != len(set(paths)):
+            raise BuildError(f"development override for {name} needs unique literal Git paths")
+        delta = read_patch(ROOT / "patches" / "development" / name, entry["sha256"])
+        overrides[name] = DevelopmentOverride(tuple(paths), delta)
+    return overrides
+
+
+def patch_paths(src: Path, delta: bytes) -> set[str]:
+    """Read the destinations in Git's NUL-terminated patch summary."""
+    output = git(src, "apply", "--numstat", "-z", "-", stdin=delta)
+    paths = set()
+    for record in output.rstrip(b"\0").split(b"\0"):
+        fields = record.split(b"\t", 2)
+        if len(fields) != 3 or not fields[2]:
+            raise BuildError("development overrides require ordinary Git patch paths")
+        paths.add(fields[2].decode("utf-8"))
+    return paths
+
+
 def prepare(plan: dict, dest: Path, remote: str = UPSTREAM, base: str | None = None) -> str:
     """Replay reviewed upstream deltas, then the exact locked local patches."""
-    host_base = base or plan["upstream"]["commit"]
+    host_base = plan["upstream"]["commit"] if base is None else base
     if not SHA.fullmatch(host_base):
         raise BuildError("candidate base must be a full Git commit ID")
     if dest.exists() or dest.is_symlink():
@@ -136,13 +216,8 @@ def prepare(plan: dict, dest: Path, remote: str = UPSTREAM, base: str | None = N
     local_deltas = []
     for patch in plan.get("local_patches", []):
         name = patch["file"]
-        path = ROOT / "patches" / name
-        if path.is_symlink() or not path.is_file():
-            raise BuildError(f"missing regular local patch: {name}")
-        delta = path.read_bytes()
-        if hashlib.sha256(delta).hexdigest() != patch["sha256"]:
-            raise BuildError(f"local patch {name} does not match the locked SHA-256")
-        local_deltas.append((name, delta))
+        local_deltas.append((name, read_patch(ROOT / "patches" / name, patch["sha256"])))
+    overrides = development_overrides(plan) if base is not None else {}
     patches = [patch["commit"] for patch in plan["patches"]]
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="herdr-source-", dir=dest.parent) as temporary:
@@ -161,7 +236,30 @@ def prepare(plan: dict, dest: Path, remote: str = UPSTREAM, base: str | None = N
             )
             apply_delta(src, delta, f"patch {patch} on {host_base}")
         for name, delta in local_deltas:
-            apply_delta(src, delta, f"local patch {name} on {host_base}")
+            label = f"local patch {name} on {host_base}"
+            if override := overrides.get(name):
+                replaced = set(override.paths)
+                if not replaced <= patch_paths(src, delta):
+                    raise BuildError(
+                        f"development override for {name} lists unpatched release paths"
+                    )
+                if not patch_paths(src, override.delta) <= replaced:
+                    raise BuildError(
+                        f"development override for {name} has edits outside its replacement paths"
+                    )
+                apply_delta(src, delta, label, exclude=override.paths)
+                before = git(src, "write-tree").decode().strip()
+                apply_delta(src, override.delta, f"development override for {name} on {host_base}")
+                # The patch summary only shows the destination of a rename.
+                # Inspect the staged delta without rename detection so a
+                # replacement cannot also delete an unlisted source file.
+                changed = git(src, "diff", "--cached", "--name-only", "--no-renames", "-z", before)
+                if not set(changed.decode().split("\0")[:-1]) <= replaced:
+                    raise BuildError(
+                        f"development override for {name} has edits outside its replacement paths"
+                    )
+            else:
+                apply_delta(src, delta, label)
         if base is None:
             cargo = tomllib.loads((src / "Cargo.toml").read_text(encoding="utf-8"))
             if cargo["package"]["version"] != plan["version"]:

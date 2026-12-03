@@ -1,0 +1,111 @@
+diff --git a/src/api/schema.rs b/src/api/schema.rs
+index 8077377e2c7d2752a91b92c8af81534feffea4e9..7752e98781df772c9d4a08ac28840428af54231c 100644
+--- a/src/api/schema.rs
++++ b/src/api/schema.rs
+@@ -107,6 +107,7 @@ operations::define_operations! {
+     PaneClear(PaneTarget) => "pane.clear", true, true;
+     PaneEditScrollback(PaneTarget) => "pane.edit_scrollback", true, true;
+     PaneSelectionRead(PaneSelectionReadParams) => "pane.selection.read", false, true;
++    PaneCommandBlocksRead(PaneCommandBlocksReadParams) => "pane.command_blocks.read", false, true;
+     PaneCopyMotion(PaneCopyMotionParams) => "pane.copy_motion", false, true;
+     PaneCopySearch(PaneCopySearchParams) => "pane.copy_search", false, true;
+     PaneList(PaneListParams) => "pane.list", false, false;
+diff --git a/src/client/shell/overlays.rs b/src/client/shell/overlays.rs
+index 7c826d8b8eda94c09c8176f2d9c189c2e19119c1..5096508391e8d4152515cca65306d38c28f87a34 100644
+--- a/src/client/shell/overlays.rs
++++ b/src/client/shell/overlays.rs
+@@ -61,7 +61,10 @@ pub(crate) fn render_client_overlay(
+         ClientShellOverlay::ReleaseNotes(v) => {
+             render_release_notes_overlay(b, v, &s.update_install_command, p)
+         }
+-        ClientShellOverlay::Rename(v) => render_rename_overlay(b, v, p),
++        ClientShellOverlay::Rename(v) => render_text_prompt(b, v.title, &v.input, " ↵ save ", p),
++        ClientShellOverlay::CommandBlockCount(v) => {
++            render_text_prompt(b, &v.title(), &v.input, " ↵ copy ", p)
++        }
+         ClientShellOverlay::ConfirmClose(v) => render_confirm_close_overlay(b, v, p),
+         ClientShellOverlay::Help(v) => render_help_overlay(b, v, k, p),
+         ClientShellOverlay::Navigator(v) => {
+@@ -635,9 +638,11 @@ fn render_onboarding_overlay(
+     })
+ }
+ 
+-fn render_rename_overlay(
++fn render_text_prompt(
+     b: &mut Buffer,
+-    v: &ClientRenameOverlay,
++    title: &str,
++    editor: &TextEditor,
++    primary_label: &str,
+     p: &Palette,
+ ) -> Option<OverlayRender> {
+     let q = popup(b.area, 56, 7)?;
+@@ -647,7 +652,7 @@ fn render_rename_overlay(
+         i.x,
+         i.y,
+         i.width,
+-        v.title,
++        title,
+         Style::default()
+             .fg(p.text)
+             .bg(p.panel_bg)
+@@ -658,17 +663,17 @@ fn render_rename_overlay(
+     let cursor = text_editor::render(
+         b,
+         Rect::new(input.x + 1, input.y, input.width.saturating_sub(1), 1),
+-        &v.input,
++        editor,
+         Style::default().fg(p.text).bg(p.surface0),
+     );
+     let rs = row(i, &[8, 10, 12], 2, 3);
+-    let [save, clear, cancel] = rs.as_slice() else {
++    let [primary, clear, cancel] = rs.as_slice() else {
+         return None;
+     };
+     button(
+         b,
+-        *save,
+-        " ↵ save ",
++        *primary,
++        primary_label,
+         Style::default()
+             .fg(p.accent_foreground())
+             .bg(p.accent)
+@@ -682,7 +687,7 @@ fn render_rename_overlay(
+     button(b, *cancel, " esc cancel ", n);
+     Some(OverlayRender {
+         area: q,
+-        primary: *save,
++        primary: *primary,
+         clear: *clear,
+         cancel: *cancel,
+         navigator_popup: Rect::default(),
+diff --git a/src/client/shell_runtime.rs b/src/client/shell_runtime.rs
+index 723cbb9507cc59b9b044564f25cc6cb754aaa99f..2dad33dc475a2681fa704ef3b04e4b21fede4c2d 100644
+--- a/src/client/shell_runtime.rs
++++ b/src/client/shell_runtime.rs
+@@ -40,6 +40,9 @@ pub(super) fn dispatch_client_shell_actions(
+                     }
+                 }
+             }
++            shell::ClientShellAction::TerminalClipboardWrite(bytes) => {
++                crate::selection::write_terminal_osc52_bytes(&bytes);
++            }
+             shell::ClientShellAction::ActivateEndpoint {
+                 endpoint_id,
+                 target,
+diff --git a/src/server/client_commands.rs b/src/server/client_commands.rs
+index 97092b45f0573111bb0f0a0d94ea63aa1ff26ffc..bfacb73c305733df12326f30faf3e22004efc4c8 100644
+--- a/src/server/client_commands.rs
++++ b/src/server/client_commands.rs
+@@ -250,6 +250,10 @@ mod tests {
+             actual.remove("pane.clear").as_deref(),
+             Some("0301d288ba198ddaa427dd7421c71911cccaf4ea03544531efa8b67ca21b08f6")
+         );
++        assert_eq!(
++            actual.remove("pane.command_blocks.read").as_deref(),
++            Some("790025d5e8c6dd7362728d1beda0800343ad67260255263c4b854ef27917029c")
++        );
+         assert_eq!(
+             actual.remove("pane.link.resolve").as_deref(),
+             Some("f5e4a3e01453ae7b188f127ce951c12c20e0bebcc17cc364eeb6d1a01fd5bf81")

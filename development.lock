@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "verified_on": "e8d7d9705a7a2c89cef4dd42079379f05685af87",
+  "overrides": [
+    {
+      "file": "herdr-command-copy.patch",
+      "sha256": "6462f63e58526797ae95172a3695bcdc92c32953d78541d2e7b9daa50bd79994",
+      "release_sha256": "6cfcb8a743e65d3961b20c531b68162a36a07a8caf7c159958bd07d130997634",
+      "replaces": [
+        "src/api/schema.rs",
+        "src/api/server.rs",
+        "src/client/shell/overlays.rs",
+        "src/client/shell_runtime.rs",
+        "src/server/client_commands.rs"
+      ]
+    }
+  ]
+}

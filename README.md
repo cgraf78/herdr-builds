@@ -45,6 +45,35 @@ To require a clean development replay, dispatch **Upstream health** with
 `require_head_replay` enabled. The schedule never changes patches, publishes
 a release, or moves the fleet pin.
 
+### Keep a patch healthy without adopting development HEAD
+
+`development.lock` records the exact upstream commit used by the required
+development command-copy test. It also pins compatibility hunks for a limited
+set of paths in an existing release patch. For a candidate, the builder reuses
+every other hunk from the release patch and applies the development replacement
+for the listed paths. Some listed paths no longer need a hunk because upstream
+now derives the behavior elsewhere. This file is only read when preparing a
+candidate. It does not change `build.lock` or enter a release manifest.
+
+When **Upstream health** reports a new conflict, inspect upstream for a stock
+replacement first. If the patch is still needed, use a scratch checkout of
+the new upstream commit and replay the locked upstream PRs and local patches
+in order. Preserve upstream behavior in any conflicts. Put only the changed
+candidate hunks in `patches/development/` and update their SHA-256, replacement
+path list, and `verified_on` in `development.lock`. Its `release_sha256` ties
+the adaptation to the shared patch it was reviewed against. To check both:
+
+```sh
+python3 scripts/build.py prepare .source
+python3 scripts/build.py prepare .candidate --candidate-base "$(jq -r .verified_on development.lock)"
+```
+
+The required development check builds the reviewed candidate, runs the
+command-block and schema tests, and exercises clipboard copy in a private PTY.
+The scheduled advisory still tries the moving HEAD. Neither check publishes
+or installs anything. Remove an override once the regular patch applies to
+both trees or the next deliberately chosen release no longer needs it.
+
 ## Publish and choose a build
 
 Keep immutable releases enabled and protect `v*` tags against updates and
