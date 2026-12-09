@@ -14,6 +14,9 @@ pane reader drops the prompt boundaries, and copying from pane output can
 target the wrong frontend when multiple terminals are attached. The native
 actions read the retained command blocks and write only to the requesting
 terminal. They leave the protocol version and default keybindings unchanged.
+Revision 4 gives those copies their own 4 MiB text limit. Revision 3 reused
+the 192 KiB guard for clipboard writes from programs in a pane, so it refused
+ordinary long command output.
 
 ## Check a change
 
