@@ -453,7 +453,7 @@ index 0000000000000000000000000000000000000000..01bd039008bf09e30da5afb88d3ab64a
 +    }
 +}
 diff --git a/crates/ghostty-vt/src/lib.rs b/crates/ghostty-vt/src/lib.rs
-index 8653f7aa0416f709d9540b565ec0f478a5ad7c58..183d6afbaff72c4d0871f48bfb53630b01f5c3cc 100644
+index 8653f7aa0416f709d9540b565ec0f478a5ad7c58..b7a4cf3a34ba68053ced1cdd70a4131ccd797826 100644
 --- a/crates/ghostty-vt/src/lib.rs
 +++ b/crates/ghostty-vt/src/lib.rs
 @@ -25,10 +25,12 @@ use std::slice;
@@ -469,16 +469,6 @@ index 8653f7aa0416f709d9540b565ec0f478a5ad7c58..183d6afbaff72c4d0871f48bfb53630b
  
  /// Terminfo entry the terminal emulates; child processes should see it as TERM.
  pub const TERM: &str = "xterm-256color";
-@@ -495,7 +497,8 @@ impl CellWide {
- 
- type WritePtyCallback = dyn FnMut(&[u8]) + Send;
- 
--const MAX_CLIPBOARD_BYTES: usize = 192 * 1024;
-+/// Decoded size limit for clipboard text delivered from a pane.
-+pub const MAX_CLIPBOARD_BYTES: usize = 192 * 1024;
- 
- #[derive(Default)]
- struct TerminalCallbackState {
 diff --git a/docs/next/api/herdr-api.schema.json b/docs/next/api/herdr-api.schema.json
 index e2553f75ff9a24fea89781773a46d68ba6ea3314..0c0831a8ab855885febc607cab83673a2d494ad8 100644
 --- a/docs/next/api/herdr-api.schema.json
@@ -531,7 +521,7 @@ index e2553f75ff9a24fea89781773a46d68ba6ea3314..0c0831a8ab855885febc607cab83673a
            "properties": {
              "method": {
 diff --git a/docs/next/website/src/data/config-reference.json b/docs/next/website/src/data/config-reference.json
-index f06507c142d28a58addbc6f435577861d13d1317..5b2cf4f468745d7b93bc93a489b71474c8c9f4ea 100644
+index f06507c142d28a58addbc6f435577861d13d1317..513becdb61b42e26cc4d6ff8daa863fc11718ca2 100644
 --- a/docs/next/website/src/data/config-reference.json
 +++ b/docs/next/website/src/data/config-reference.json
 @@ -715,6 +715,18 @@
@@ -542,13 +532,13 @@ index f06507c142d28a58addbc6f435577861d13d1317..5b2cf4f468745d7b93bc93a489b71474
 +          "key": "keys.copy_last_command_output",
 +          "type": "keybinding",
 +          "default": "unset",
-+          "description": "Copy the focused pane's last prompt-delimited command and output to the requesting terminal. Requires OSC 133 shell integration, an endpoint that advertises command-block reads, and a receiving terminal that supports OSC 52 writes."
++          "description": "Copy the focused pane's last prompt-delimited command and output to the requesting terminal. Requires OSC 133 shell integration, an endpoint that advertises command-block reads, and a receiving terminal that supports OSC 52 writes. A copy is limited to 4 MiB of text, and the command's prompt must be within the latest 10000 retained rows."
 +        },
 +        {
 +          "key": "keys.copy_last_n_command_outputs",
 +          "type": "keybinding",
 +          "default": "unset",
-+          "description": "Prompt for 1 to 10000 command blocks to copy from the focused pane. Only blocks delimited by retained shell prompt marks are available, and the read is limited to the latest 10000 retained rows. Uses the same endpoint and terminal support as copy_last_command_output."
++          "description": "Prompt for 1 to 10000 command blocks to copy from the focused pane. Only blocks delimited by retained shell prompt marks are available, and the read is limited to the latest 10000 retained rows. Uses the same endpoint, terminal support, and 4 MiB text limit as copy_last_command_output."
 +        },
          {
            "key": "keys.focus_pane_left",
@@ -567,16 +557,28 @@ index 439ed3315e612467ad033bb24f678896c9ef2cd4..ee7e29e3aeb5f006ae15255bc26058ca
      PaneCopyMotion(PaneCopyMotionParams),
      #[serde(rename = "pane.copy_search")]
 diff --git a/src/api/schema/panes.rs b/src/api/schema/panes.rs
-index 9dbe0221dbbb8fb92fc6506bea7ed2efeaf728ea..29b851fa55c80ba82829c2eeb78c08a4a53e6702 100644
+index 9dbe0221dbbb8fb92fc6506bea7ed2efeaf728ea..6c9fcba73faddc7c2f922f20f88974f599b8e4b0 100644
 --- a/src/api/schema/panes.rs
 +++ b/src/api/schema/panes.rs
-@@ -255,6 +255,16 @@ pub struct PaneSelectionReadParams {
+@@ -255,6 +255,28 @@ pub struct PaneSelectionReadParams {
      pub content_revision: Option<u64>,
  }
  
 +/// Search at most this many physical history rows for command blocks.
 +/// A larger number of requested blocks cannot be meaningful.
 +pub const MAX_COMMAND_BLOCK_COUNT: usize = 10_000;
++
++/// Decoded text limit for one command-block copy.
++///
++/// This is not the 192 KiB pane OSC 52 limit. That one guards against
++/// programs in a pane pushing clipboard data. A command-block copy is
++/// requested by the user from retained rows that are already bounded, so
++/// this only bounds memory and the terminal write. 4 MiB is about 5.6 MB of
++/// base64 OSC 52, under xterm.js's 10,000,000-character OSC payload limit.
++pub const MAX_COMMAND_BLOCK_BYTES: usize = 4 * 1024 * 1024;
++
++// The too-large error reports the limit in whole MiB.
++const _: () = assert!(MAX_COMMAND_BLOCK_BYTES % (1024 * 1024) == 0);
 +
 +#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 +pub struct PaneCommandBlocksReadParams {
@@ -614,10 +616,10 @@ index 83b0636f94c23847e99fb5ed02953dd04036d4ae..3814a360e0c2a347e7d31674537e2306
                  return self.handle_pane_copy_motion(request.id, params);
              }
 diff --git a/src/app/api/panes.rs b/src/app/api/panes.rs
-index b5f3baf67db29c34060b12463dca692a0f093abf..209a76f4be10593cee255d2924595dec092b5b45 100644
+index b5f3baf67db29c34060b12463dca692a0f093abf..5f737e0c499d54eb7333e405b5b687e87477514b 100644
 --- a/src/app/api/panes.rs
 +++ b/src/app/api/panes.rs
-@@ -289,6 +289,72 @@ impl App {
+@@ -289,6 +289,75 @@ impl App {
          }
      }
  
@@ -626,8 +628,8 @@ index b5f3baf67db29c34060b12463dca692a0f093abf..209a76f4be10593cee255d2924595dec
 +        id: String,
 +        params: crate::api::schema::PaneCommandBlocksReadParams,
 +    ) -> String {
-+        use crate::api::schema::MAX_COMMAND_BLOCK_COUNT;
-+        use crate::ghostty::{CommandBlocksError, MAX_CLIPBOARD_BYTES};
++        use crate::api::schema::{MAX_COMMAND_BLOCK_BYTES, MAX_COMMAND_BLOCK_COUNT};
++        use crate::ghostty::CommandBlocksError;
 +
 +        if !(1..=MAX_COMMAND_BLOCK_COUNT).contains(&params.count) {
 +            return encode_error(
@@ -649,7 +651,10 @@ index b5f3baf67db29c34060b12463dca692a0f093abf..209a76f4be10593cee255d2924595dec
 +            encode_error(
 +                id,
 +                "command_blocks_too_large",
-+                "command blocks exceed the text clipboard size limit",
++                format!(
++                    "command blocks exceed the {} MiB copy limit",
++                    MAX_COMMAND_BLOCK_BYTES / (1024 * 1024)
++                ),
 +            )
 +        };
 +        let blocks = match runtime.command_blocks(params.count) {
@@ -675,7 +680,7 @@ index b5f3baf67db29c34060b12463dca692a0f093abf..209a76f4be10593cee255d2924595dec
 +                text.push_str(&block.output);
 +            }
 +        }
-+        if text.len() > MAX_CLIPBOARD_BYTES {
++        if text.len() > MAX_COMMAND_BLOCK_BYTES {
 +            return too_large(id);
 +        }
 +        encode_success(
@@ -690,7 +695,7 @@ index b5f3baf67db29c34060b12463dca692a0f093abf..209a76f4be10593cee255d2924595dec
      pub(super) fn handle_pane_copy_motion(
          &mut self,
          id: String,
-@@ -2591,6 +2657,77 @@ mod tests {
+@@ -2591,6 +2660,137 @@ mod tests {
          );
      }
  
@@ -725,6 +730,66 @@ index b5f3baf67db29c34060b12463dca692a0f093abf..209a76f4be10593cee255d2924595dec
 +                pane_id: public_pane_id,
 +                text: "$ echo hi\nhi\n\n$ true".into(),
 +            }
++        );
++    }
++
++    /// One completed `cat` block whose output is `lines` rows of `width` bytes.
++    fn long_output_block(lines: usize, width: usize) -> (Vec<u8>, String) {
++        let row = "x".repeat(width);
++        let output = vec![row.as_str(); lines].join("\n");
++        let mut bytes = b"\x1b]133;A\x07a> \x1b]133;B\x07cat log\x1b]133;C\x07\r\n".to_vec();
++        bytes.extend(output.replace('\n', "\r\n").into_bytes());
++        bytes.extend(b"\r\n\x1b]133;A\x07a> \x1b]133;B\x07");
++        (bytes, format!("$ cat log\n{output}"))
++    }
++
++    fn insert_runtime_with(app: &mut App, cols: u16, scrollback_bytes: usize, bytes: &[u8]) {
++        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
++        app.state.insert_test_runtime(
++            pane_id,
++            crate::terminal::TerminalRuntime::test_with_scrollback_bytes(
++                cols,
++                10,
++                scrollback_bytes,
++                bytes,
++            ),
++        );
++    }
++
++    #[tokio::test]
++    async fn api_command_blocks_read_copies_output_beyond_the_pane_clipboard_limit() {
++        // Regression: the copy reused the 192 KiB pane OSC 52 guard and
++        // refused ordinary long output.
++        let (mut app, public_pane_id) = app_with_test_workspace();
++        let (bytes, expected) = long_output_block(2_000, 199);
++        assert!(expected.len() > 192 * 1024);
++        insert_runtime_with(&mut app, 200, 64 * 1024 * 1024, &bytes);
++        let response = read_command_blocks(&mut app, &public_pane_id, 1);
++        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
++        assert_eq!(
++            success.result,
++            ResponseResult::PaneSelection {
++                pane_id: public_pane_id,
++                text: expected,
++            }
++        );
++    }
++
++    #[tokio::test]
++    async fn api_command_blocks_read_rejects_output_beyond_the_copy_limit() {
++        use crate::api::schema::MAX_COMMAND_BLOCK_BYTES;
++
++        let (mut app, public_pane_id) = app_with_test_workspace();
++        let (bytes, expected) = long_output_block(4_300, 999);
++        assert!(expected.len() > MAX_COMMAND_BLOCK_BYTES);
++        insert_runtime_with(&mut app, 1_000, 256 * 1024 * 1024, &bytes);
++        let error: ErrorResponse =
++            serde_json::from_str(&read_command_blocks(&mut app, &public_pane_id, 1)).unwrap();
++        assert_eq!(error.error.code, "command_blocks_too_large");
++        assert!(
++            error.error.message.contains("4 MiB"),
++            "{}",
++            error.error.message
 +        );
 +    }
 +
@@ -1626,7 +1691,7 @@ index f80baeb82a158e7b2b1f1bc74a2bde62403678e4..ca3a9c960caee79f2cb0473eb63dd383
          self.terminal.render(frame, area, show_cursor);
      }
 diff --git a/src/pane/terminal.rs b/src/pane/terminal.rs
-index 93663813cf16a9a6212221becc62c728794c313e..3a4f6d30f666a916b20604c7749978986017e916 100644
+index 93663813cf16a9a6212221becc62c728794c313e..c9c02732f9aa27d2bf9515a3d190b89d51462fdd 100644
 --- a/src/pane/terminal.rs
 +++ b/src/pane/terminal.rs
 @@ -545,6 +545,13 @@ impl PaneTerminal {
@@ -1656,7 +1721,7 @@ index 93663813cf16a9a6212221becc62c728794c313e..3a4f6d30f666a916b20604c774997898
 +        Some(core.terminal.command_blocks(
 +            count,
 +            crate::api::schema::MAX_COMMAND_BLOCK_COUNT,
-+            crate::ghostty::MAX_CLIPBOARD_BYTES,
++            crate::api::schema::MAX_COMMAND_BLOCK_BYTES,
 +        ))
 +    }
 +
