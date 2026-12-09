@@ -521,7 +521,7 @@ index e2553f75ff9a24fea89781773a46d68ba6ea3314..0c0831a8ab855885febc607cab83673a
            "properties": {
              "method": {
 diff --git a/docs/next/website/src/data/config-reference.json b/docs/next/website/src/data/config-reference.json
-index f06507c142d28a58addbc6f435577861d13d1317..b0db47b02bea1c3bed71ebaf1bb21f7832217584 100644
+index f06507c142d28a58addbc6f435577861d13d1317..513becdb61b42e26cc4d6ff8daa863fc11718ca2 100644
 --- a/docs/next/website/src/data/config-reference.json
 +++ b/docs/next/website/src/data/config-reference.json
 @@ -715,6 +715,18 @@
@@ -532,13 +532,13 @@ index f06507c142d28a58addbc6f435577861d13d1317..b0db47b02bea1c3bed71ebaf1bb21f78
 +          "key": "keys.copy_last_command_output",
 +          "type": "keybinding",
 +          "default": "unset",
-+          "description": "Copy the focused pane's last prompt-delimited command and output to the requesting terminal. Requires OSC 133 shell integration, an endpoint that advertises command-block reads, and a receiving terminal that supports OSC 52 writes. A copy is limited to 4 MiB of text."
++          "description": "Copy the focused pane's last prompt-delimited command and output to the requesting terminal. Requires OSC 133 shell integration, an endpoint that advertises command-block reads, and a receiving terminal that supports OSC 52 writes. A copy is limited to 4 MiB of text, and the command's prompt must be within the latest 10000 retained rows."
 +        },
 +        {
 +          "key": "keys.copy_last_n_command_outputs",
 +          "type": "keybinding",
 +          "default": "unset",
-+          "description": "Prompt for 1 to 10000 command blocks to copy from the focused pane. Only blocks delimited by retained shell prompt marks are available, and the read is limited to the latest 10000 retained rows. Uses the same endpoint and terminal support as copy_last_command_output."
++          "description": "Prompt for 1 to 10000 command blocks to copy from the focused pane. Only blocks delimited by retained shell prompt marks are available, and the read is limited to the latest 10000 retained rows. Uses the same endpoint, terminal support, and 4 MiB text limit as copy_last_command_output."
 +        },
          {
            "key": "keys.focus_pane_left",
@@ -557,10 +557,10 @@ index 439ed3315e612467ad033bb24f678896c9ef2cd4..ee7e29e3aeb5f006ae15255bc26058ca
      PaneCopyMotion(PaneCopyMotionParams),
      #[serde(rename = "pane.copy_search")]
 diff --git a/src/api/schema/panes.rs b/src/api/schema/panes.rs
-index 9dbe0221dbbb8fb92fc6506bea7ed2efeaf728ea..45d7c84986422f77d6b46af0f95742bd671fc5aa 100644
+index 9dbe0221dbbb8fb92fc6506bea7ed2efeaf728ea..6c9fcba73faddc7c2f922f20f88974f599b8e4b0 100644
 --- a/src/api/schema/panes.rs
 +++ b/src/api/schema/panes.rs
-@@ -255,6 +255,25 @@ pub struct PaneSelectionReadParams {
+@@ -255,6 +255,28 @@ pub struct PaneSelectionReadParams {
      pub content_revision: Option<u64>,
  }
  
@@ -576,6 +576,9 @@ index 9dbe0221dbbb8fb92fc6506bea7ed2efeaf728ea..45d7c84986422f77d6b46af0f95742bd
 +/// this only bounds memory and the terminal write. 4 MiB is about 5.6 MB of
 +/// base64 OSC 52, under xterm.js's 10,000,000-character OSC payload limit.
 +pub const MAX_COMMAND_BLOCK_BYTES: usize = 4 * 1024 * 1024;
++
++// The too-large error reports the limit in whole MiB.
++const _: () = assert!(MAX_COMMAND_BLOCK_BYTES % (1024 * 1024) == 0);
 +
 +#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 +pub struct PaneCommandBlocksReadParams {

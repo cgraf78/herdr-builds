@@ -69,6 +69,8 @@ jobs:
             native_text_links_follow_terminal_wraps_and_keep_explicit_targets \
             styled_client_composition_preserves_pane_hyperlinks \
             command_blocks_single_binding_targets_the_current_pane \
+            api_command_blocks_read_copies_output_beyond_the_pane_clipboard_limit \
+            api_command_blocks_read_rejects_output_beyond_the_copy_limit \
             generated_protocol_schema_artifact_is_current; do
             grep -Rq "fn $name(" src
             cargo test --locked --release --target "$TARGET" --bin herdr "$name"

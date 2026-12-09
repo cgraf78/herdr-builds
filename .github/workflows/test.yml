@@ -48,6 +48,8 @@ jobs:
           # Cargo succeeds for a filter matching zero tests. Require the
           # checked-in behavioral tests as well as successful test binaries.
           grep -Rq 'fn command_blocks_single_binding_targets_the_current_pane(' src
+          grep -Rq 'fn api_command_blocks_read_copies_output_beyond_the_pane_clipboard_limit(' src
+          grep -Rq 'fn api_command_blocks_read_rejects_output_beyond_the_copy_limit(' src
           cargo test --locked --bin herdr command_blocks
           grep -Rq 'fn generated_protocol_schema_artifact_is_current(' src
           cargo test --locked --bin herdr generated_protocol_schema_artifact_is_current

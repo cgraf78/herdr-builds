@@ -5,7 +5,7 @@
     {
       "file": "herdr-command-copy.patch",
       "sha256": "6462f63e58526797ae95172a3695bcdc92c32953d78541d2e7b9daa50bd79994",
-      "release_sha256": "83c8556487bcc255a64fbf5c6dfba45dc8e6cc419bfecbc686370b0c9ef756ad",
+      "release_sha256": "5c20453ae61d12c0713a7b992f0d90223ceee29917ab5a0166d8ba61cac9b123",
       "replaces": [
         "src/api/schema.rs",
         "src/api/server.rs",
