@@ -327,25 +327,43 @@ def manifest(plan: dict, dist: Path) -> None:
     )
 
 
-def verify_upload(plan: dict, dist: Path, release: dict) -> None:
-    """Reject a draft whose exact inventory or server-side checksums differ."""
+def verify_upload(plan: dict, dist: Path, release: dict, *, published: bool = False) -> None:
+    """Reject a release whose inventory or server-side checksums differ.
+
+    A draft must match this exact package set byte for byte. A published
+    release is verified by inventory and well-formed digests only:
+    rebuilt binaries need not be byte-identical, so digest equality with
+    a rebuild would false-fail an idempotent re-run. The stage workflow
+    separately compares the published snapshot.lock recipe to the plan.
+    """
     if (
-        release["isDraft"] is not True
+        release["isDraft"] is not (not published)
         or release["isPrerelease"] is not True
         or release["tagName"] != plan["release"]
     ):
-        raise BuildError("expected the reviewed release tag to be an unpublished prerelease")
+        state = "published" if published else "unpublished"
+        raise BuildError(f"expected the reviewed release tag to be an {state} prerelease")
     names = [
         *(f"herdr-{platform}" for platform in TARGETS),
         "snapshot.lock",
         "SHA256SUMS",
         "LICENSES.tar.gz",
     ]
-    expected = {name: f"sha256:{digest(dist / name)}" for name in names}
     actual = {row["name"]: row["digest"] for row in release["assets"]}
-    if len(release["assets"]) != len(expected) or actual != expected:
+    if len(release["assets"]) != len(names) or set(actual) != set(names):
+        raise BuildError("release assets differ from the verified package set inventory")
+    if published:
+        if release.get("isImmutable") is not True:
+            raise BuildError("published release is not immutable")
+        if any(
+            not isinstance(digest, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", digest)
+            for digest in actual.values()
+        ):
+            raise BuildError("published release asset digests are malformed")
+        return
+    expected = {name: f"sha256:{digest(dist / name)}" for name in names}
+    if actual != expected:
         raise BuildError("draft release assets differ from the verified local package set")
-
 
 def main() -> int:
     """Expose the same assembly and verification commands to CI and local builds."""
@@ -365,6 +383,7 @@ def main() -> int:
     upload = cmds.add_parser("verify-upload")
     upload.add_argument("dist", type=Path)
     upload.add_argument("release", type=Path)
+    upload.add_argument("--published", action="store_true")
     args = parser.parse_args()
     try:
         plan = load_plan(ROOT / "build.lock")
@@ -385,7 +404,7 @@ def main() -> int:
             manifest(plan, args.dist)
         else:
             release = json.loads(args.release.read_text(encoding="utf-8"))
-            verify_upload(plan, args.dist, release)
+            verify_upload(plan, args.dist, release, published=args.published)
     except ReplayConflict as error:
         print(f"herdr-builds: {error}", file=sys.stderr)
         return CANDIDATE_DRIFT if args.command == "prepare" and args.candidate_base else 1
