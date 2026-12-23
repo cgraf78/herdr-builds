@@ -45,8 +45,9 @@ is also published using the generic `ci-advisory-v1` dashboard artifact. It call
 review before adopting that commit, but does not invalidate an existing release.
 Fetch, recipe validation, and pinned replay failures still fail the workflow.
 To require a clean development replay, dispatch **Upstream health** with
-`require_head_replay` enabled. The schedule never changes patches, publishes
-a release, or moves the fleet pin.
+`require_head_replay` enabled. The health schedule never changes patches,
+publishes a release, or moves the fleet pin; it is the early warning that
+the local patches stopped replaying on development HEAD.
 
 ### Keep a patch healthy without adopting development HEAD
 
@@ -79,8 +80,42 @@ both trees or the next deliberately chosen release no longer needs it.
 
 ## Publish and choose a build
 
-Keep immutable releases enabled and protect `v*` tags against updates and
-deletions. After `Tests / Required` is green on the intended `main` commit,
+The scheduled **Auto-release** workflow follows the tmux-builds policy: it
+checks the latest official upstream stable release daily and, when no
+published downstream release covers it, replays the locked recipe onto the
+new base on a candidate branch, runs the full build matrix, and only then
+fast-forwards `main` to the candidate lock, tags it, and publishes the
+verified release. Preview and development builds never trigger it. A patch
+conflict or any build failure publishes nothing and leaves the pin
+unchanged; the failed scheduled run is the signal to rebase the patches,
+and the next daily run retries. An interrupted run resumes from the locked
+recipe or the existing tag instead of deriving a second candidate.
+Publishing still does not move the Dotfiles fleet pin; adopting a release
+is a separate, deliberate change. A locked-but-unpublished recipe resumes
+only when it is auto-release provenance (the bot candidate commit or its
+annotated tag); a manual pin bump or manual tag stays behind the human
+publish gate below and the schedule leaves it alone. Immutable releases
+must stay enabled: the workflow token may not be able to read that
+setting, so publication verifies `isImmutable` immediately after and a
+mutable published release fails the run and is refused as coverage by the
+next decide. To exercise the candidate path without publishing, dispatch
+**Auto-release** with `dry_run`: alone it builds the real candidate and
+stops; with a `candidate_commit` it replays the exact release patches (no
+development overrides, unlike the health candidate) onto that commit, and
+`candidate_version` must match that tree's Cargo version. The candidate
+branch is deleted afterwards and nothing is tagged or released. When a
+stable cut makes the exact release patch conflict, promote the
+`patches/development/` hunks into the release patch, update its
+`local_patches[].sha256` in `build.lock`, and update `development.lock`
+(`release_sha256`, `verified_on`, or remove the override entry) in the
+same change, or the health workflow will fail on the
+stale tie instead of reporting drift.
+
+Manual revision releases keep the human gate. Keep immutable releases
+enabled, protect `v*` tags against updates and deletions, and keep
+`main` fast-forwardable by `github-actions[bot]` (no required-PR or
+required-check ruleset without a bot bypass), or the auto-release
+promote step fails visibly after every candidate build. After `Tests / Required` is green on the intended `main` commit,
 create and push the tag printed by `python3 scripts/build.py plan | jq -r .release`.
 The release workflow rebuilds all four targets, attests the outputs, and
 verifies the hosted digests. It stops at a draft.
@@ -113,9 +148,11 @@ successful **Release** run's ID and use:
 )
 ```
 
-Never replace a published tag or asset. If an upload was interrupted, inspect
-the incomplete draft before retrying. Keep the same tag and delete only a
-confirmed incomplete unpublished draft when rebuilding it from the same commit.
+Never replace a published tag or asset. If an upload was interrupted, the
+stage workflow deletes only a draft it can prove is an interrupted workflow
+draft for the same commit (bot-authored, target matching the tag commit)
+and recreates it; any other draft fails the run for human inspection.
+Keep the same tag when rebuilding from the same commit.
 
 The release contains the four stock-format binaries, `SHA256SUMS`, upstream
 and vendored terminal notices, and `snapshot.lock`. The manifest records the

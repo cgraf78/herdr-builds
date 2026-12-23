@@ -32,7 +32,10 @@ class BuildTests(unittest.TestCase):
         first = self.commit("two\n")
         second = self.commit("three\n")
         self.plan = build.load_plan(Path(__file__).resolve().parents[1] / "build.lock")
-        self.plan["upstream"]["commit"] = base
+        # Pin the fixture baseline so the suite passes on a candidate
+        # branch whose build.lock already carries the next upstream pin.
+        self.plan["version"] = "0.9.5"
+        self.plan["upstream"] = {"tag": "v0.9.5", "commit": base}
         self.plan["patches"] = [{"commit": first, "pr": 5457}, {"commit": second, "pr": 5457}]
         self.plan["local_patches"] = []
         self.plan["publisher"] = "cgraf78"
@@ -344,6 +347,16 @@ class BuildTests(unittest.TestCase):
         release["assets"][0]["digest"] = "sha256:" + "a" * 64
         with self.assertRaises(build.BuildError):
             build.verify_upload(self.plan, dist, release)
+        release["assets"][0]["digest"] = "sha256:" + build.digest(
+            dist / release["assets"][0]["name"]
+        )
+        with self.assertRaises(build.BuildError):
+            build.verify_upload(self.plan, dist, release, published=True)
+        release["isDraft"] = False
+        with self.assertRaises(build.BuildError):
+            build.verify_upload(self.plan, dist, release, published=True)
+        release["isImmutable"] = True
+        build.verify_upload(self.plan, dist, release, published=True)
 
 
 if __name__ == "__main__":

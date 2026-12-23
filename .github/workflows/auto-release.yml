@@ -1,0 +1,492 @@
+name: Auto-release
+
+# Same policy as tmux-builds: a daily schedule checks the latest official
+# upstream stable release and, when no published downstream release covers
+# it, builds the locked recipe on the new base and publishes it. Preview
+# and development builds never trigger. Publication does not move the
+# Dotfiles fleet pin; adoption stays a separate, deliberate change. The
+# Upstream health workflow keeps its separate job: warning when the local
+# patches stop replaying on development HEAD.
+
+on:
+  schedule:
+    - cron: '10 5 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build the candidate but never commit to main, tag, or publish
+        type: boolean
+        default: false
+      candidate_commit:
+        description: Dry-run only - upstream commit to replay the recipe onto
+        type: string
+        default: ''
+      candidate_version:
+        description: Dry-run only - version for the candidate lock (default locked)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  decide:
+    if: github.repository == 'cgraf78/herdr-builds'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      action: ${{ steps.decide.outputs.action }}
+      dry_run: ${{ steps.decide.outputs.dry_run }}
+      release_tag: ${{ steps.decide.outputs.release_tag }}
+      upstream_tag: ${{ steps.decide.outputs.upstream_tag }}
+      upstream_commit: ${{ steps.decide.outputs.upstream_commit }}
+      build_ref: ${{ steps.decide.outputs.build_ref }}
+      base_sha: ${{ steps.decide.outputs.base_sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Test release policy
+        run: python3 -m unittest tests.test_release_policy -v
+      - name: Decide from upstream and downstream release state
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          CANDIDATE_COMMIT: ${{ inputs.candidate_commit }}
+          CANDIDATE_VERSION: ${{ inputs.candidate_version }}
+        run: |-
+          set -euo pipefail
+          base_sha=$(git rev-parse HEAD)
+          echo "base_sha=$base_sha" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
+          if [[ $GITHUB_REF != refs/heads/main ]]; then
+            echo "Auto-release runs only from main; the candidate_commit seam exercises upstream replay." >&2
+            exit 1
+          fi
+          test "$(jq -er .publisher build.lock)" = "$GITHUB_REPOSITORY_OWNER"
+          if [[ -n "$CANDIDATE_COMMIT" || -n "$CANDIDATE_VERSION" ]]; then
+            # The simulation seam is dry-run only; a candidate override
+            # must never reach the publish path.
+            test "$DRY_RUN" = true
+            [[ $CANDIDATE_COMMIT =~ ^[a-f0-9]{40}$ ]]
+            version=${CANDIDATE_VERSION:-$(jq -er .version build.lock)}
+            [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            {
+              echo "action=dry-run"
+              echo "upstream_tag=v$version"
+              echo "upstream_commit=$CANDIDATE_COMMIT"
+              echo "release_tag=dry-run-$GITHUB_RUN_ID"
+              echo "build_ref="
+            } >> "$GITHUB_OUTPUT"
+            echo "Dry-run candidate: recipe replay onto $CANDIDATE_COMMIT as v$version." \
+              >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # The upstream repository has one source of truth: build.py.
+          upstream_url=$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import build; print(build.UPSTREAM)')
+          upstream_repo=${upstream_url#https://github.com/}
+          upstream_repo=${upstream_repo%.git}
+          if ! gh api "repos/$upstream_repo/releases/latest" \
+              > "$RUNNER_TEMP/upstream.json" 2> "$RUNNER_TEMP/upstream.err"; then
+            # Only a genuine 404 means "no stable release yet"; any other
+            # API failure must fail visibly, never read as no-op.
+            if ! grep -q 'HTTP 404' "$RUNNER_TEMP/upstream.err"; then
+              cat "$RUNNER_TEMP/upstream.err" >&2
+              exit 1
+            fi
+            # A renamed or privatized upstream also 404s; only a live
+            # repository with no stable release reads as no-op.
+            gh api "repos/$upstream_repo" --jq .full_name > /dev/null
+            echo null > "$RUNNER_TEMP/upstream.json"
+          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[]' | jq -s '.' > "$RUNNER_TEMP/downstream.json"
+          decision=$(python3 scripts/release_policy.py decide \
+            --upstream-json "$RUNNER_TEMP/upstream.json" \
+            --downstream-json "$RUNNER_TEMP/downstream.json")
+          echo "$decision"
+          action=$(jq -er .action <<< "$decision")
+          echo "action=$action" >> "$GITHUB_OUTPUT"
+          echo "Auto-release decision: $(jq -er .reason <<< "$decision")" \
+            >> "$GITHUB_STEP_SUMMARY"
+          if [[ $action == none ]]; then
+            exit 0
+          fi
+          upstream_tag=$(jq -er .upstream_tag <<< "$decision")
+          if ! upstream_commit=$(gh api "repos/$upstream_repo/commits/refs%2Ftags%2F$upstream_tag" --jq .sha 2>/dev/null); then
+            if [[ $action != resume ]]; then
+              echo "Cannot resolve upstream tag $upstream_tag." >&2
+              exit 1
+            fi
+            # Upstream yanked the stable tag after the pin moved; the
+            # locked commit is the recipe input and the build fetch is
+            # the check that it still exists upstream.
+            upstream_commit=$(jq -er .upstream.commit build.lock)
+          fi
+          [[ $upstream_commit =~ ^[a-f0-9]{40}$ ]]
+          {
+            echo "release_tag=$(jq -er .release_tag <<< "$decision")"
+            echo "upstream_tag=$upstream_tag"
+            echo "upstream_commit=$upstream_commit"
+          } >> "$GITHUB_OUTPUT"
+          release_tag=$(jq -er .release_tag <<< "$decision")
+          tag_sha=''
+          if ! tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$release_tag" \
+              --jq .sha 2> "$RUNNER_TEMP/tag.err"); then
+            if ! grep -q 'HTTP 404' "$RUNNER_TEMP/tag.err"; then
+              cat "$RUNNER_TEMP/tag.err" >&2
+              exit 1
+            fi
+            tag_sha=''
+          fi
+          if [[ $action == new && -n $tag_sha ]]; then
+            # A pre-existing tag for the derived release is manual or
+            # stale state. Fail before building or moving the pin,
+            # unless it already points at the candidate branch tip an
+            # interrupted run promoted from.
+            branch_sha=$(git ls-remote origin "refs/heads/auto-release/$release_tag" | cut -f1)
+            if [[ $tag_sha != "$branch_sha" ]]; then
+              echo "Tag $release_tag already exists at $tag_sha; refusing to auto-release over it." >&2
+              exit 1
+            fi
+          fi
+          if [[ $action == resume ]]; then
+            # The locked recipe must be the upstream stable tree, and the
+            # locked state must be auto-release provenance: a bot lock
+            # commit on main or a bot-annotated auto-release tag. A manual
+            # pin bump or manual tag stays behind the human publish gate.
+            test "$(jq -er .upstream.commit build.lock)" = "$upstream_commit"
+            lock_commit=$(git log -1 --format=%H -- build.lock)
+            lock_author=$(git log -1 --format=%ae "$lock_commit")
+            lock_committer=$(git log -1 --format=%ce "$lock_commit")
+            provenance=false
+            if [[ $lock_author == '41898282+github-actions[bot]@users.noreply.github.com' &&
+                  $lock_committer == '41898282+github-actions[bot]@users.noreply.github.com' &&
+                  $(git rev-list --parents -n 1 "$lock_commit" | wc -w) == 2 &&
+                  $(git diff --name-only "$lock_commit^" "$lock_commit") == build.lock ]]; then
+              provenance=true
+            fi
+            if [[ -n $tag_sha ]]; then
+              tag_type=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$release_tag" --jq .object.type)
+              if [[ $tag_type == tag ]]; then
+                tag_object=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$release_tag" --jq .object.sha)
+                tag_message=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_object" --jq .message)
+                if [[ $tag_message == "auto-release: $release_tag"* ]]; then
+                  provenance=true
+                fi
+              fi
+            fi
+            if [[ -n $tag_sha ]]; then
+              # Bind the tag before any job executes its tree: it must be
+              # on main with the identical locked recipe.
+              git merge-base --is-ancestor "$tag_sha" "$base_sha"
+              git show "$tag_sha:build.lock" | cmp -s - build.lock
+            fi
+            if [[ $provenance != true && $DRY_RUN != true ]]; then
+              echo "::warning title=Herdr auto-release::$release_tag is locked but not auto-release provenance; leaving it to the manual publish gate."
+              echo "action=none" >> "$GITHUB_OUTPUT"
+              echo "$release_tag is locked but not auto-release provenance; leaving it to the manual publish gate." \
+                >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            # Build the exact tagged commit when a tag already exists;
+            # otherwise the locked recipe on main is the build input and
+            # the promote job creates the tag after a green build.
+            if [[ -n $tag_sha ]]; then
+              echo "build_ref=$tag_sha" >> "$GITHUB_OUTPUT"
+            else
+              # Tag the pin commit itself, never a later main tip that
+              # swept in post-pin changes.
+              echo "build_ref=$lock_commit" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+  candidate:
+    name: Prepare candidate recipe
+    needs: decide
+    if: needs.decide.outputs.action == 'new' || needs.decide.outputs.action == 'dry-run'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.candidate.outputs.sha }}
+      branch: ${{ steps.candidate.outputs.branch }}
+    env:
+      ACTION: ${{ needs.decide.outputs.action }}
+      DRY_RUN: ${{ needs.decide.outputs.dry_run }}
+      RELEASE_TAG: ${{ needs.decide.outputs.release_tag }}
+      UPSTREAM_TAG: ${{ needs.decide.outputs.upstream_tag }}
+      UPSTREAM_COMMIT: ${{ needs.decide.outputs.upstream_commit }}
+      BASE_SHA: ${{ needs.decide.outputs.base_sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.decide.outputs.base_sha }}
+          fetch-depth: 0
+      - name: Commit the candidate lock on its branch
+        id: candidate
+        run: |-
+          set -euo pipefail
+          if [[ $ACTION == dry-run || $DRY_RUN == true ]]; then
+            branch="auto-release/dry-run-$GITHUB_RUN_ID"
+          else
+            branch="auto-release/$RELEASE_TAG"
+          fi
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          python3 scripts/release_policy.py candidate-lock \
+            --upstream-tag "$UPSTREAM_TAG" \
+            --upstream-commit "$UPSTREAM_COMMIT" \
+            --out "$RUNNER_TEMP/candidate.lock"
+          # The candidate must be a valid recipe before anything is pushed.
+          cp "$RUNNER_TEMP/candidate.lock" build.lock
+          python3 scripts/build.py plan > /dev/null
+          git checkout -- build.lock
+          if git ls-remote --exit-code origin "refs/heads/$branch" > /dev/null 2>&1; then
+            git fetch -q origin "refs/heads/$branch:refs/remotes/origin/$branch"
+            existing=$(git rev-parse "refs/remotes/origin/$branch")
+            parent=$(git rev-parse "$existing^")
+            changed=$(git diff --name-only "$parent" "$existing")
+            if [[ $parent == "$BASE_SHA" && $changed == build.lock ]] &&
+                git show "$existing:build.lock" | cmp -s - "$RUNNER_TEMP/candidate.lock"; then
+              echo "Reusing candidate branch $branch at $existing."
+              echo "sha=$existing" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            author=$(git log -1 --format=%ae "$existing")
+            committer=$(git log -1 --format=%ce "$existing")
+            parents=$(git rev-list --parents -n 1 "$existing" | wc -w)
+            if [[ $changed != build.lock || $parents != 2 ||
+                  $author != '41898282+github-actions[bot]@users.noreply.github.com' ||
+                  $committer != '41898282+github-actions[bot]@users.noreply.github.com' ]]; then
+              echo "Candidate branch $branch is not a single bot lock commit; refusing to reuse or replace it. Clean it up manually if it is stale." >&2
+              exit 1
+            fi
+            echo "Replacing stale candidate branch $branch."
+            test "$(git ls-remote origin "refs/heads/$branch" | cut -f1)" = "$existing"
+            git push -q origin --delete "$branch"
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          cp "$RUNNER_TEMP/candidate.lock" build.lock
+          git add build.lock
+          git commit -qm "Pin Herdr $UPSTREAM_TAG for auto-release" \
+            -m "Generated by the Auto-release workflow after the upstream stable release appeared. The pin reaches main only after the full build matrix passes on this candidate."
+          sha=$(git rev-parse HEAD)
+          git push -q origin "$sha:refs/heads/$branch"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: [decide, candidate]
+    if: >-
+      always() && needs.decide.result == 'success' &&
+      (needs.decide.outputs.action == 'new' ||
+       needs.decide.outputs.action == 'resume' ||
+       needs.decide.outputs.action == 'dry-run') &&
+      ((needs.decide.outputs.action == 'resume' && needs.candidate.result == 'skipped') ||
+       (needs.decide.outputs.action != 'resume' && needs.candidate.result == 'success'))
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ needs.candidate.outputs.sha || needs.decide.outputs.build_ref }}
+
+  promote:
+    name: Promote pin and tag
+    needs: [decide, candidate, build]
+    if: >-
+      always() && needs.build.result == 'success' &&
+      needs.decide.outputs.dry_run != 'true' &&
+      (needs.decide.outputs.action == 'new' || needs.decide.outputs.action == 'resume')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      proceed: ${{ steps.promote.outputs.proceed }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ACTION: ${{ needs.decide.outputs.action }}
+      RELEASE_TAG: ${{ needs.decide.outputs.release_tag }}
+      UPSTREAM_TAG: ${{ needs.decide.outputs.upstream_tag }}
+      UPSTREAM_COMMIT: ${{ needs.decide.outputs.upstream_commit }}
+      BASE_SHA: ${{ needs.decide.outputs.base_sha }}
+      BUILD_REF: ${{ needs.candidate.outputs.sha || needs.decide.outputs.build_ref }}
+      CANDIDATE_BRANCH: ${{ needs.candidate.outputs.branch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.candidate.outputs.sha || needs.decide.outputs.build_ref }}
+          fetch-depth: 0
+      - name: Validate build ref before executing its scripts
+        run: |-
+          set -euo pipefail
+          git fetch -q origin main
+          if [[ $ACTION == resume ]]; then
+            git merge-base --is-ancestor "$BUILD_REF" refs/remotes/origin/main
+            git show refs/remotes/origin/main:build.lock | cmp -s - build.lock
+          else
+            test "$(git rev-parse "$BUILD_REF^")" = "$BASE_SHA"
+            test "$(git diff --name-only "$BASE_SHA" "$BUILD_REF")" = build.lock
+          fi
+          test "$(jq -er .release build.lock)" = "$RELEASE_TAG"
+          test "$(jq -er .publisher build.lock)" = "$GITHUB_REPOSITORY_OWNER"
+      - name: Fast-forward main and create the release tag
+        id: promote
+        run: |-
+          set -euo pipefail
+          # Re-decide against live state: another run may have published
+          # while this build ran, and main may have moved. A covered
+          # release is a no-op success; a moved main fails visibly and
+          # the next daily run re-decides from the new base.
+          upstream_url=$(python3 -c 'import sys; sys.path.insert(0, "scripts"); import build; print(build.UPSTREAM)')
+          upstream_repo=${upstream_url#https://github.com/}
+          upstream_repo=${upstream_repo%.git}
+          if ! gh api "repos/$upstream_repo/releases/latest" \
+              > "$RUNNER_TEMP/upstream.json" 2> "$RUNNER_TEMP/upstream.err"; then
+            grep -q 'HTTP 404' "$RUNNER_TEMP/upstream.err"
+            gh api "repos/$upstream_repo" --jq .full_name > /dev/null
+            echo null > "$RUNNER_TEMP/upstream.json"
+          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[]' | jq -s '.' > "$RUNNER_TEMP/downstream.json"
+          # Decide from the pre-promotion lock on the base commit so the
+          # classification matches the one that started this run.
+          git show "$BASE_SHA:build.lock" > "$RUNNER_TEMP/base.lock"
+          cp build.lock "$RUNNER_TEMP/build.lock"
+          cp "$RUNNER_TEMP/base.lock" build.lock
+          decision=$(python3 scripts/release_policy.py decide \
+            --upstream-json "$RUNNER_TEMP/upstream.json" \
+            --downstream-json "$RUNNER_TEMP/downstream.json")
+          cp "$RUNNER_TEMP/build.lock" build.lock
+          echo "$decision"
+          if [[ $(jq -er .action <<< "$decision") == none ]]; then
+            if [[ -n $CANDIDATE_BRANCH ]]; then
+              branch_sha=$(git ls-remote origin "refs/heads/$CANDIDATE_BRANCH" | cut -f1)
+              if [[ $branch_sha == "$BUILD_REF" ]]; then
+                git push -q origin --delete "$CANDIDATE_BRANCH"
+              fi
+            fi
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            echo "Release already covered; nothing to promote." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          test "$(jq -er .release_tag <<< "$decision")" = "$RELEASE_TAG"
+          test "$(jq -er .upstream_tag <<< "$decision")" = "$UPSTREAM_TAG"
+          if ! live_upstream_commit=$(gh api "repos/$upstream_repo/commits/refs%2Ftags%2F$UPSTREAM_TAG" --jq .sha 2>/dev/null); then
+            if [[ $ACTION != resume ]]; then
+              echo "Cannot resolve upstream tag $UPSTREAM_TAG." >&2
+              exit 1
+            fi
+            live_upstream_commit=$UPSTREAM_COMMIT
+          fi
+          test "$live_upstream_commit" = "$UPSTREAM_COMMIT"
+          git fetch -q origin main
+          main_sha=$(git rev-parse refs/remotes/origin/main)
+          # Verify the tag state before moving main: a conflicting tag
+          # must fail with the pin untouched.
+          tag_sha=''
+          if git ls-remote --exit-code origin "refs/tags/$RELEASE_TAG" > /dev/null 2>&1; then
+            tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$RELEASE_TAG" --jq .sha)
+            test "$tag_sha" = "$BUILD_REF"
+          fi
+          if [[ $ACTION == new ]]; then
+            if [[ $main_sha != "$BASE_SHA" && $main_sha != "$BUILD_REF" ]]; then
+              echo "main moved from $BASE_SHA to $main_sha during the build; failing so the next run re-decides." >&2
+              exit 1
+            fi
+            # The candidate must be exactly one lock commit on the base.
+            test "$(git rev-parse "$BUILD_REF^")" = "$BASE_SHA"
+            test "$(git diff --name-only "$BASE_SHA" "$BUILD_REF")" = build.lock
+            if [[ $main_sha == "$BASE_SHA" ]]; then
+              git push -q origin "$BUILD_REF:refs/heads/main"
+            fi
+          else
+            git merge-base --is-ancestor "$BUILD_REF" refs/remotes/origin/main
+            git show refs/remotes/origin/main:build.lock | cmp -s - build.lock
+          fi
+          if [[ -z $tag_sha ]]; then
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git tag -a "$RELEASE_TAG" -m "auto-release: $RELEASE_TAG" "$BUILD_REF"
+            git push -q origin "refs/tags/$RELEASE_TAG"
+          fi
+          if [[ -n $CANDIDATE_BRANCH ]]; then
+            branch_sha=$(git ls-remote origin "refs/heads/$CANDIDATE_BRANCH" | cut -f1)
+            if [[ $branch_sha == "$BUILD_REF" ]]; then
+              git push -q origin --delete "$CANDIDATE_BRANCH"
+            fi
+          fi
+          echo "proceed=true" >> "$GITHUB_OUTPUT"
+
+  stage:
+    needs: [decide, candidate, build, promote]
+    if: always() && needs.promote.outputs.proceed == 'true'
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release-stage.yml
+    with:
+      tag: ${{ needs.decide.outputs.release_tag }}
+      ref: ${{ needs.candidate.outputs.sha || needs.decide.outputs.build_ref }}
+      publish: true
+
+  cleanup:
+    name: Remove dry-run candidate branch
+    needs: [decide, candidate, build]
+    if: always() && needs.decide.outputs.dry_run == 'true' && needs.candidate.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      BRANCH: ${{ needs.candidate.outputs.branch }}
+      CANDIDATE_SHA: ${{ needs.candidate.outputs.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: true
+      - name: Delete the dry-run branch
+        run: |-
+          set -euo pipefail
+          branch_sha=$(git ls-remote origin "refs/heads/$BRANCH" | cut -f1)
+          if [[ $branch_sha == "$CANDIDATE_SHA" ]]; then
+            git push -q origin --delete "$BRANCH"
+          elif [[ -n $branch_sha ]]; then
+            echo "Dry-run branch $BRANCH moved to $branch_sha; leaving it for inspection." >&2
+            exit 1
+          fi
+
+  report:
+    name: Report fail-safe outcome
+    needs: [decide, candidate, build, promote, stage]
+    if: failure() && needs.decide.outputs.action != 'none' && needs.decide.outputs.action != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Name what did not happen
+        env:
+          ACTION: ${{ needs.decide.outputs.action }}
+          RELEASE_TAG: ${{ needs.decide.outputs.release_tag }}
+        run: |
+          {
+            echo "## Auto-release run failed ($ACTION $RELEASE_TAG)"
+            echo "Check the failed job for how far this run got: a candidate"
+            echo "build failure publishes nothing and leaves the pin unchanged"
+            echo "(the local patches may no longer replay on the new upstream"
+            echo "stable base; rebase them and the next daily run retries),"
+            echo "while a stage failure after promotion leaves the pin and tag"
+            echo "in place for the next run to resume. The Upstream health"
+            echo "advisory remains the development-HEAD drift signal."
+          } >> "$GITHUB_STEP_SUMMARY"
