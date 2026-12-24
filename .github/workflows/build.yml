@@ -56,14 +56,14 @@ jobs:
           persist-credentials: false
       - name: Replay exact reviewed source
         run: python3 scripts/build.py prepare .source
-      - uses: cgraf78/actions/.github/actions/rust-toolchain@e9c539904ca43843e65f36b8b8d729db21007cd5
+      - uses: cgraf78/actions/.github/actions/rust-toolchain@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
         with:
           toolchain: ${{ needs.plan.outputs.rust }}
           targets: ${{ matrix.target }}
       - uses: vercel-labs/setup-zig@83c1594f26b86da8a9a8ddd9b5ee5f3af0f96943 # v1.0.2
         with:
           version: ${{ needs.plan.outputs.zig }}
-      - uses: cgraf78/actions/.github/actions/musl-build-prereqs@e9c539904ca43843e65f36b8b8d729db21007cd5
+      - uses: cgraf78/actions/.github/actions/musl-build-prereqs@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
         if: runner.os == 'Linux'
       - name: Test native links and command copy
         working-directory: .source
