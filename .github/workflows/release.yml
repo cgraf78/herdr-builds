@@ -36,7 +36,7 @@ jobs:
       ref: ${{ github.sha }}
 
   # A manually pushed tag stops at a verified draft; publishing it is the
-  # human procedure in README.md. Only the scheduled auto-release for a
+  # separate procedure in README.md. Only the scheduled auto-release for a
   # new upstream stable release publishes without that step.
   stage:
     needs: build
