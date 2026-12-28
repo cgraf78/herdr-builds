@@ -93,8 +93,8 @@ recipe or the existing tag instead of deriving a second candidate.
 Publishing still does not move the Dotfiles fleet pin; adopting a release
 is a separate, deliberate change. A locked-but-unpublished recipe resumes
 only when it is auto-release provenance (the bot candidate commit or its
-annotated tag); a manual pin bump or manual tag stays behind the human
-publish gate below and the schedule leaves it alone. Immutable releases
+annotated tag); a manual pin bump or manual tag follows the publish
+procedure below and the schedule leaves it alone. Immutable releases
 must stay enabled: the workflow token may not be able to read that
 setting, so publication verifies `isImmutable` immediately after and a
 mutable published release fails the run and is refused as coverage by the
@@ -111,7 +111,8 @@ stable cut makes the exact release patch conflict, promote the
 same change, or the health workflow will fail on the
 stale tie instead of reporting drift.
 
-Manual revision releases keep the human gate. Keep immutable releases
+Manual revision releases stop at a draft, which is verified and then
+published as described below. Keep immutable releases
 enabled, protect `v*` tags against updates and deletions, and keep
 `main` fast-forwardable by `github-actions[bot]` (no required-PR or
 required-check ruleset without a bot bypass), or the auto-release
