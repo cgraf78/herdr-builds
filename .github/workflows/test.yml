@@ -37,7 +37,7 @@ jobs:
           python3 scripts/build.py prepare .candidate --candidate-base "$base"
           plan=$(python3 scripts/build.py plan)
           jq -r '"rust=\(.rust)", "zig=\(.zig)"' <<< "$plan" >> "$GITHUB_OUTPUT"
-      - uses: cgraf78/actions/.github/actions/rust-toolchain@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
+      - uses: cgraf78/actions/.github/actions/rust-toolchain@90e8fbca21705659b3b5a50709310c0e4ee476c6
         with:
           toolchain: ${{ steps.plan.outputs.rust }}
       - uses: vercel-labs/setup-zig@83c1594f26b86da8a9a8ddd9b5ee5f3af0f96943 # v1.0.2
