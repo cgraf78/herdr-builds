@@ -196,6 +196,10 @@ def development_overrides(plan: dict) -> dict[str, DevelopmentOverride]:
 
 def patch_paths(src: Path, delta: bytes) -> set[str]:
     """Read the destinations in Git's NUL-terminated patch summary."""
+    if not delta:
+        # An empty override means upstream now supplies the replaced
+        # paths' behavior; it edits nothing itself.
+        return set()
     output = git(src, "apply", "--numstat", "-z", "-", stdin=delta)
     paths = set()
     for record in output.rstrip(b"\0").split(b"\0"):
@@ -249,7 +253,10 @@ def prepare(plan: dict, dest: Path, remote: str = UPSTREAM, base: str | None = N
                     )
                 apply_delta(src, delta, label, exclude=override.paths)
                 before = git(src, "write-tree").decode().strip()
-                apply_delta(src, override.delta, f"development override for {name} on {host_base}")
+                if override.delta:
+                    apply_delta(
+                        src, override.delta, f"development override for {name} on {host_base}"
+                    )
                 # The patch summary only shows the destination of a rename.
                 # Inspect the staged delta without rename detection so a
                 # replacement cannot also delete an unlisted source file.

@@ -1,0 +1,103 @@
+name: Drift rebase merge
+
+# Merges a health-generated auto-rebase PR once Tests pass on its exact
+# head, then dispatches Upstream health on main so the drift advisory
+# clears by supersession instead of standing until the next schedule.
+# This workflow never checks out or executes PR code; it only reads PR
+# metadata through the API and merges the verified head SHA.
+
+on:
+  workflow_run:
+    workflows: [Tests]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: drift-merge
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    name: Merge verified auto-rebase PR
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      startsWith(github.event.workflow_run.head_branch, 'auto/drift-rebase-') &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BRANCH: ${{ github.event.workflow_run.head_branch }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Verify and merge the auto-rebase PR
+        run: |-
+          set -euo pipefail
+          pr=$(gh pr list --head "$BRANCH" --state open \
+            --json number,author,headRefOid,baseRefName,title,headRepository \
+            --jq '[.[] | select(.headRepository.nameWithOwner
+              == env.GITHUB_REPOSITORY)][0] // empty')
+          if [[ -z $pr ]]; then
+            echo "No open PR for $BRANCH; nothing to merge." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          number=$(jq -r .number <<< "$pr")
+          author=$(jq -r .author.login <<< "$pr")
+          head=$(jq -r .headRefOid <<< "$pr")
+          base_ref=$(jq -r .baseRefName <<< "$pr")
+          title=$(jq -r .title <<< "$pr")
+          if [[ $author != 'github-actions[bot]' || $head != "$HEAD_SHA" || $base_ref != main ]]; then
+            echo "::error::PR #$number is not the verified bot auto-rebase PR (author=$author head=$head base=$base_ref)"
+            exit 1
+          fi
+          # Scope fence: only development overrides may merge this way.
+          files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number/files" --paginate \
+            --jq '.[] | .filename, (.previous_filename // empty)')
+          listed=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number/files" --paginate --jq 'length' | awk '{s+=$1} END {print s}')
+          changed_files=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number" --jq '.changed_files')
+          if [[ $listed != "$changed_files" ]]; then
+            echo "::error::PR #$number file list incomplete ($listed of $changed_files)"
+            exit 1
+          fi
+          while IFS= read -r path; do
+            case "$path" in
+              development.lock|patches/development/*) ;;
+              *) echo "::error::PR #$number touches out-of-scope path: $path"; exit 1 ;;
+            esac
+          done <<< "$files"
+          # Stale fence: if main moved the recipe since the PR branched,
+          # close it and let a fresh health run regenerate the rebase.
+          parent=$(gh api "repos/$GITHUB_REPOSITORY/commits/$head" --jq '.parents[0].sha')
+          main_sha=$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '.commit.sha')
+          if [[ $parent != "$main_sha" ]]; then
+            touched=$(gh api "repos/$GITHUB_REPOSITORY/compare/$parent...$main_sha" \
+              --jq '[.files[] | .filename, (.previous_filename // empty) | select(. == "build.lock" or . == "development.lock" or startswith("patches/"))] | length')
+            if [[ $touched != 0 ]]; then
+              gh pr close "$number" --comment 'Superseded: main moved the recipe since this rebase branched. A fresh Upstream health run regenerates it.'
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH" || true
+              gh workflow run health.yml --ref main
+              echo "PR #$number closed as stale; health redispatched." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          fi
+          # Do not move main under a running auto-release promotion;
+          # the hourly CI check merges this green PR as backstop.
+          releasing=$(gh run list --workflow auto-release.yml --status in_progress --json databaseId --jq 'length')
+          if [[ $releasing != 0 ]]; then
+            echo "Auto-release in progress; deferring merge of PR #$number." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          gh api --method PUT "repos/$GITHUB_REPOSITORY/pulls/$number/merge" \
+            -f merge_method=squash -f sha="$head" -f commit_title="$title" > /dev/null
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH" || true
+          echo "Merged PR #$number; dispatching Tests and Upstream health on main." >> "$GITHUB_STEP_SUMMARY"
+          # Merges made with GITHUB_TOKEN do not trigger push workflows;
+          # dispatch both so main carries Tests evidence and the drift
+          # advisory clears by supersession.
+          gh workflow run test.yml --ref main
+          gh workflow run health.yml --ref main
