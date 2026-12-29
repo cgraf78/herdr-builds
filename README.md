@@ -38,45 +38,41 @@ the native musl linker. Run Cargo with `--locked` in `.source`. GitHub Actions
 runs Herdr's link and command-copy regressions and tests the packaged executable on
 Linux and macOS, both x86-64 and arm64, using disposable named PTY sessions.
 
-The scheduled **Upstream health** workflow checks the pinned recipe and tries a
-separate replay on development HEAD. A patch conflict is reported as a warning
-and in the run summary, with the conflicting patch in the log. The warning
-is also published using the generic `ci-advisory-v1` dashboard artifact. It calls for
-review before adopting that commit, but does not invalidate an existing release.
-Fetch, recipe validation, and pinned replay failures still fail the workflow.
-To require a clean development replay, dispatch **Upstream health** with
-`require_head_replay` enabled. The health schedule never changes patches,
-publishes a release, or moves the fleet pin; it is the early warning that
-the local patches stopped replaying on development HEAD.
+The scheduled **Upstream health** workflow checks the pinned recipe,
+reports upstream releases and carried-PR state, and tries a separate
+replay on development HEAD. Patch conflicts produce an advisory in the
+run summary and `ci-advisory-v1` dashboard artifact. Fetch, validation,
+and pinned replay errors fail the workflow. Dispatch with
+`require_head_replay` enabled to make a development conflict fail.
 
-### Keep a patch healthy without adopting development HEAD
+### Development overrides and drift self-heal
 
-`development.lock` records the exact upstream commit used by the required
-development command-copy test. It also pins compatibility hunks for a limited
-set of paths in an existing release patch. For a candidate, the builder reuses
-every other hunk from the release patch and applies the development replacement
-for the listed paths. Some listed paths no longer need a hunk because upstream
-now derives the behavior elsewhere. This file is only read when preparing a
-candidate. It does not change `build.lock` or enter a release manifest.
+`development.lock` records the exact upstream commit the required
+development command-copy test replays, plus compatibility hunks in
+`patches/development/` for the subset of release-patch paths that no
+longer replay on development HEAD. Overrides are candidate-only: the
+exact release patches still replay on the pinned stable, and each
+override ties to its release patch by `release_sha256`. Some listed
+paths need no hunk because upstream now derives the behavior
+elsewhere; an empty override means upstream supplies that behavior —
+drop the patch at the next stable pin move.
 
-When **Upstream health** reports a new conflict, inspect upstream for a stock
-replacement first. If the patch is still needed, use a scratch checkout of
-the new upstream commit and replay the locked upstream PRs and local patches
-in order. Preserve upstream behavior in any conflicts. Put only the changed
-candidate hunks in `patches/development/` and update their SHA-256, replacement
-path list, and `verified_on` in `development.lock`. Its `release_sha256` ties
-the adaptation to the shared patch it was reviewed against. To check both:
-
-```sh
-python3 scripts/build.py prepare .source
-python3 scripts/build.py prepare .candidate --candidate-base "$(jq -r .verified_on development.lock)"
-```
-
-The required development check builds the reviewed candidate, runs the
-command-block and schema tests, and exercises clipboard copy in a private PTY.
-The scheduled advisory still tries the moving HEAD. Neither check publishes
-or installs anything. Remove an override once the regular patch applies to
-both trees or the next deliberately chosen release no longer needs it.
+When health finds drift, it rebases mechanically itself
+(`scripts/rebase-drift.py`): a clean cherry-pick of the local patches
+onto development HEAD becomes updated overrides in an
+`auto/drift-rebase-<candidate>` PR touching only `development.lock`
+and `patches/development/`, never `build.lock`. The PR merges itself
+when Tests pass, then health is dispatched again so the advisory
+clears. A true conflict — including a carried upstream PR delta that
+no longer replays — leaves the advisory standing for a judgment
+fixup. A reviewed hand override that already replays cleanly on
+development HEAD is not drift, even though its cherry-pick
+conflicts by construction. Clean health also prunes overrides
+upstream no longer needs.
+When a stable cut makes the exact release patch conflict, promote
+the override hunks into the release patch, update its `build.lock`
+digest, and remove or retie the override in the same change as the
+pin move.
 
 ## Publish and choose a build
 
@@ -113,7 +109,9 @@ stale tie instead of reporting drift.
 
 Manual revision releases stop at a draft, which is verified and then
 published as described below. Keep immutable releases
-enabled, protect `v*` tags against updates and deletions, and keep
+enabled, protect `v*` tags against updates and deletions, allow
+GitHub Actions to create and approve pull requests (drift self-heal
+opens its rebase PR with the workflow token), and keep
 `main` fast-forwardable by `github-actions[bot]` (no required-PR or
 required-check ruleset without a bot bypass), or the auto-release
 promote step fails visibly after every candidate build. After `Tests / Required` is green on the intended `main` commit,

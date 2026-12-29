@@ -13,6 +13,12 @@ on:
 permissions:
   contents: read
 
+# Serialize health runs so overlapping drift detections cannot race
+# auto-rebase branches or PRs.
+concurrency:
+  group: upstream-health
+  cancel-in-progress: false
+
 jobs:
   pinned:
     name: Verify pinned source
@@ -27,11 +33,15 @@ jobs:
   upstream:
     name: Inspect upstream and replay candidate
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
+      - name: Initialize advisory state
+        run: ': > "$RUNNER_TEMP/advisories.txt"'
       - name: Report release and patch state
         env:
           GH_TOKEN: ${{ github.token }}
@@ -47,15 +57,15 @@ jobs:
             done
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Try patches on current upstream HEAD without publishing
-        env:
-          REQUIRE_HEAD_REPLAY: ${{ inputs.require_head_replay }}
+        id: candidate
         run: |-
           set -euo pipefail
           base=$(git ls-remote --exit-code https://github.com/herdrdev/herdr.git HEAD | cut -f1)
-          : > "$RUNNER_TEMP/advisories.txt"
           printf '## Candidate upstream commit %s\n' "$base" >> "$GITHUB_STEP_SUMMARY"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
           if python3 scripts/build.py prepare .candidate --candidate-base "$base"; then
             echo 'Patches replay cleanly. The fleet selection was not changed.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'drift=false' >> "$GITHUB_OUTPUT"
           else
             rc=$?
             # build.py reserves 3 for a patch that cannot replay on a candidate.
@@ -63,15 +73,131 @@ jobs:
               echo 'Candidate check failed before a patch conflict could be established.' >> "$GITHUB_STEP_SUMMARY"
               exit "$rc"
             fi
-            echo 'Development HEAD has patch drift. Review and rebase before adopting it.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'Development HEAD has patch drift. Attempting mechanical rebase.' >> "$GITHUB_STEP_SUMMARY"
             message="Upstream patch drift on development HEAD $base. Review before adopting it."
             printf '%s\n' "$message" > "$RUNNER_TEMP/advisories.txt"
             echo "::warning title=Herdr upstream patch drift::$message"
-            if [[ ${REQUIRE_HEAD_REPLAY:-false} == true ]]; then
-              exit "$rc"
-            fi
+            echo 'drift=true' >> "$GITHUB_OUTPUT"
           fi
+      - name: Rebase patches onto upstream HEAD as development overrides
+        id: rebase
+        env:
+          BASE: ${{ steps.candidate.outputs.base }}
+        run: |-
+          set -euo pipefail
+          # Runs on clean health too, so an override upstream no longer
+          # needs is pruned instead of diverging silently. A true
+          # conflict (exit 3) leaves the advisory standing for Argus.
+          set +e
+          python3 scripts/rebase-drift.py --candidate-base "$BASE" > "$RUNNER_TEMP/rebase.json"
+          rc=$?
+          set -e
+          if [[ $rc == 3 ]]; then
+            # Advisory stands even when candidate prepare was clean via
+            # existing overrides: a cherry-pick conflict is divergence
+            # the empty advisory must not clear.
+            message="Upstream patch drift on development HEAD $BASE. Review before adopting it."
+            printf '%s\n' "$message" > "$RUNNER_TEMP/advisories.txt"
+            echo "::warning title=Herdr upstream patch drift::$message"
+            echo 'Mechanical rebase conflicted; advisory stands for judgment fixup.' >> "$GITHUB_STEP_SUMMARY"
+            echo 'pr=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ $rc != 0 ]]; then
+            exit "$rc"
+          fi
+          cat "$RUNNER_TEMP/rebase.json" >> "$GITHUB_STEP_SUMMARY"
+          overrides_changed=$(jq -r .overrides_changed "$RUNNER_TEMP/rebase.json")
+          if [[ $overrides_changed != true ]]; then
+            # Only verified_on would move; discard so clean health does
+            # not open a PR every day.
+            git checkout -- development.lock patches/development 2>/dev/null || true
+            git clean -fdq development.lock patches/development
+            echo 'pr=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo 'pr=true' >> "$GITHUB_OUTPUT"
+      - name: Verify rebase and open auto-rebase PR
+        if: steps.rebase.outputs.pr == 'true'
+        env:
+          BASE: ${{ steps.candidate.outputs.base }}
+          GH_TOKEN: ${{ github.token }}
+        run: |-
+          set -euo pipefail
+          # Scope fence: a drift rebase may only move development
+          # overrides, never the release pin in build.lock.
+          changed=$(git status --porcelain | cut -c4-)
+          echo "$changed"
+          while IFS= read -r path; do
+            case "$path" in
+              development.lock|patches/development/*) ;;
+              *) echo "::error::drift rebase touched out-of-scope path: $path"; exit 1 ;;
+            esac
+          done <<< "$changed"
+          rm -rf .candidate .source
+          python3 scripts/build.py prepare .source
+          python3 scripts/build.py prepare .candidate --candidate-base "$BASE"
+          branch="auto/drift-rebase-${BASE:0:12}"
+          export BRANCH="$branch"
+          # Same-repo bot PRs only: a fork PR reusing the predictable
+          # branch name must not suppress or impersonate the rebase.
+          existing=$(gh pr list --head "$branch" --state open \
+            --json number,author,headRepository \
+            --jq '[.[] | select(.author.login == "github-actions[bot]"
+              and .headRepository.nameWithOwner == env.GITHUB_REPOSITORY)] | length')
+          if [[ $existing != 0 ]]; then
+            echo "Open auto-rebase PR already exists for $branch; re-dispatching Tests." >> "$GITHUB_STEP_SUMMARY"
+            # A deferred merge, failed dispatch, or cancelled Tests
+            # run otherwise strands the PR with no workflow_run to
+            # trigger drift-merge; re-dispatch is idempotent.
+            gh workflow run test.yml --ref "$branch"
+            exit 0
+          fi
+          # Close superseded bot rebase PRs for older candidates.
+          gh pr list --state open --json number,author,headRefName,headRepository \
+            --jq '.[] | select(.author.login == "github-actions[bot]"
+              and .headRepository.nameWithOwner == env.GITHUB_REPOSITORY
+              and (.headRefName | startswith("auto/drift-rebase-"))
+              and .headRefName != env.BRANCH) | .number' \
+            | while read -r stale; do
+                gh pr close "$stale" --comment 'Superseded by a rebase onto a newer upstream HEAD.'
+              done
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout -b "$branch"
+          git add development.lock patches/development
+          git commit -m "Rebase development overrides onto upstream ${BASE:0:12}"
+          # Lease against the fetched remote branch: a branch that
+          # outlived its PR (stale close, manual close) must not reject
+          # the regeneration push with stale info.
+          if git fetch -q origin "$branch" 2>/dev/null; then
+            git push --force-with-lease="$branch:$(git rev-parse FETCH_HEAD)" origin "$branch"
+          else
+            git push origin "$branch"
+          fi
+          {
+            echo "Mechanical patch-drift rebase onto upstream HEAD \`$BASE\`, generated by the Upstream health workflow."
+            echo
+            echo 'Only development overrides move; the exact release patches and `build.lock` pin are untouched, so no adoption word is needed or consumed.'
+            echo
+            echo 'This PR merges itself when Tests pass (drift-merge workflow), then dispatches Upstream health to clear the advisory.'
+            echo
+            echo "<!-- hatch-drift-rebase candidate=$BASE -->"
+          } > "$RUNNER_TEMP/pr-body.md"
+          gh pr create --head "$branch" --base main \
+            --title "Rebase development overrides onto upstream ${BASE:0:12}" \
+            --body-file "$RUNNER_TEMP/pr-body.md"
+          # PRs opened with GITHUB_TOKEN do not trigger pull_request
+          # workflows; dispatch Tests on the branch explicitly.
+          gh workflow run test.yml --ref "$branch"
+      - name: Fail on drift when required
+        if: steps.candidate.outputs.drift == 'true' && inputs.require_head_replay
+        run: exit 3
       - name: Publish scheduled CI advisory state
+        # Only once a candidate outcome is established: publishing the
+        # pre-initialized empty file after an early failure would
+        # falsely clear a standing advisory.
+        if: always() && steps.candidate.outputs.drift != '' 
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: ci-advisory-v1
